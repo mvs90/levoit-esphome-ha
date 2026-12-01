@@ -1,7 +1,8 @@
 """Add device's photos and notes: devices/onboarding.json of tuct/levoit.
 
-Per device a photo, its status, spec and a few words, how easy it is to open
-and the routes (flash the original ESP, add an ESP, custom hardware), taken
+Per device a photo, its status, spec and a few words, how easy it is to open,
+the routes (flash the original ESP, add an ESP, custom hardware), the guide's
+sections for each step and a wiring diagram per ESP variant, taken
 from the tuct/levoit README gallery, and the component's model codes, by which
 every device of that model gets the photo (sidebar page, dashboard cards).
 Read from main like the templates, so the Add device page changes with a PR
@@ -15,7 +16,8 @@ Plain Python without Home Assistant, so it is easy to test.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
 import re
 from typing import Any
 
@@ -28,6 +30,11 @@ CONTENT_REF = "main"
 STATUSES = ("tested", "partly_tested", "untested", "development", "planned", "custom")
 OPENS = ("easy", "medium", "hard")
 ROUTES = ("flash", "add_esp", "custom")
+# the guide's sections Add device links, by the chosen ESP
+SECTIONS = ("disassembly", "flash", "add_esp", "assembly")
+# template variants (templates.json) a wiring diagram can be for
+VARIANTS = ("original", "xiao_c3", "c3", "s3")
+_SECTION = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _MODEL = re.compile(r"^[A-Z0-9]+$")
 # a path in the repo, no way out of it
@@ -52,12 +59,18 @@ class DeviceContent:
     status_note: str | None = None
     spec: str | None = None
     models: tuple[str, ...] = ()  # the component's model codes, e.g. CORE300S
+    # section -> URL of that heading in the guide
+    sections: Mapping[str, str] = field(default_factory=dict)
+    # template variant -> URL of its wiring diagram
+    wiring: Mapping[str, str] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         """For the WebSocket answer."""
         data = asdict(self)
         data["routes"] = list(self.routes)
         data["models"] = list(self.models)
+        data["sections"] = dict(self.sections)
+        data["wiring"] = dict(self.wiring)
         return data
 
 
@@ -82,6 +95,38 @@ def _guide_url(path: str) -> str:
     """A folder opens as a tree on GitHub, a file (docs/humidifiers.md) as a blob."""
     kind = "blob" if "." in path.rsplit("/", 1)[-1] else "tree"
     return f"https://github.com/{GITHUB_REPO}/{kind}/{CONTENT_REF}/{path}"
+
+
+def _readme_url(path: str) -> str:
+    """The guide as a Markdown file, so a heading anchor works: a folder's README."""
+    if "." in path.rsplit("/", 1)[-1]:
+        return f"https://github.com/{GITHUB_REPO}/blob/{CONTENT_REF}/{path}"
+    return f"https://github.com/{GITHUB_REPO}/blob/{CONTENT_REF}/{path}/README.md"
+
+
+def _sections(value: Any, guide: str) -> dict[str, str]:
+    """The known sections with a usable anchor; anything else is left out."""
+    if not isinstance(value, dict):
+        return {}
+    return {
+        key: f"{_readme_url(guide)}#{anchor}"
+        for key, anchor in value.items()
+        if key in SECTIONS and isinstance(anchor, str) and _SECTION.match(anchor)
+    }
+
+
+def _wiring(value: Any) -> dict[str, str]:
+    """The known variants with an image in the repo; anything else is left out."""
+    if not isinstance(value, dict):
+        return {}
+    return {
+        variant: f"{GITHUB_RAW}/{CONTENT_REF}/{image}"
+        for variant, image in value.items()
+        if variant in VARIANTS
+        and isinstance(image, str)
+        and _PATH.match(image)
+        and image.lower().endswith(_PHOTO)
+    }
 
 
 def _models(value: Any) -> tuple[str, ...]:
@@ -134,6 +179,8 @@ def parse_content(data: Any) -> dict[str, DeviceContent]:
                 status_note=_text(entry, "status_note", required=False),
                 spec=_text(entry, "spec", required=False),
                 models=_models(entry.get("models")),
+                sections=_sections(entry.get("sections"), guide),
+                wiring=_wiring(entry.get("wiring")),
             )
         except ValueError:
             continue

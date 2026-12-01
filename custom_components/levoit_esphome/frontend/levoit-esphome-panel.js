@@ -2037,7 +2037,44 @@ class LevoitEsphomePanel extends HTMLElement {
     return `<div class="wz-head-photo">${this._wzPhoto(m.model, m.content, "lg")}${this._wzHead(
       `${esc(m.title)}: which ESP?`,
       `A template config follows tuct/levoit: every update rewrites it from the newest template, keeping name, secrets and channel. Other ESP makes a config of your own for a board or pins without a template.${routes}`,
-    )}</div><div class="wz-grid">${cards}</div>${custom}`;
+    )}</div><div class="wz-grid">${cards}</div>${this._wzGuideSteps(m)}${custom}`;
+  }
+
+  // The guide's steps for the chosen ESP: take it apart, flash the original or
+  // add an ESP, put it together; with that ESP's wiring diagram if there is one
+  _wzGuideSteps(m) {
+    const a = this._add;
+    const c = m.content;
+    if (!a.variant || !c) return "";
+    const variant = a.variant === "custom" ? null : m.variants.find((v) => v.file === a.variant);
+    const route = variant?.variant === "original" ? "flash" : "add_esp";
+    const sections = c.sections || {};
+    const steps = [
+      ["disassembly", "Take it apart"],
+      [route, route === "flash" ? "Flash the original ESP32" : "Add your own ESP32"],
+      ["assembly", "Put it back together"],
+    ]
+      .filter(([key]) => sections[key])
+      .map(
+        ([key, text], i) =>
+          `<a class="wz-step-link" href="${esc(sections[key])}" target="_blank" rel="noreferrer"><span class="n">${i + 1}</span>${esc(
+            text,
+          )}${icon("open")}</a>`,
+      )
+      .join("");
+    const image = variant ? (c.wiring || {})[variant.variant] : null;
+    if (!steps && !image) return "";
+    const flashLink = sections[route];
+    const wiring = image
+      ? `<a class="wz-wiring" href="${esc(flashLink || image)}" target="_blank" rel="noreferrer" title="Open the wiring in the guide"><img src="${esc(
+          image,
+        )}" alt="Wiring for ${esc(variant.title)}" loading="lazy" referrerpolicy="no-referrer"></a>`
+      : "";
+    return `<div class="wz-guide">
+      <div class="hint">From the ${esc(c.title)} guide, for ${esc(variant ? variant.title : "your own ESP")}:</div>
+      ${steps ? `<div class="wz-steps">${steps}</div>` : ""}
+      ${wiring}
+    </div>`;
   }
 
   _wzDeviceScreen() {
@@ -5457,6 +5494,17 @@ button.wz-step:focus-visible .wz-dot { box-shadow: 0 0 0 3px var(--primary-color
 .wz-fields .hint { line-height: 1.35; }
 .wz-field { padding: 8px 20px 12px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
 .wz-custom { border-top: 1px solid var(--divider-color); margin-top: 4px; }
+.wz-guide { border-top: 1px solid var(--divider-color); padding: 12px 20px 16px; display: flex; flex-direction: column; gap: 10px; }
+.wz-guide .hint { font-size: 13px; }
+.wz-steps { display: flex; flex-wrap: wrap; gap: 8px; }
+.wz-step-link { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px 6px 6px; border-radius: 18px;
+  border: 1px solid var(--divider-color); color: var(--primary-text-color); text-decoration: none; font-size: 14px; }
+.wz-step-link:hover { border-color: var(--primary-color); }
+.wz-step-link .n { width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+  background: var(--primary-color); color: var(--text-primary-color, #fff); font-size: 12px; font-weight: 600; }
+.wz-step-link svg { width: 14px; height: 14px; fill: var(--secondary-text-color); }
+.wz-wiring { display: block; max-width: 900px; border-radius: 10px; overflow: hidden; border: 1px solid var(--divider-color); background: #fff; }
+.wz-wiring img { display: block; width: 100%; height: auto; }
 .wz-custom .hint.pad { padding: 12px 20px 0; font-size: 13px; }
 .inp.err { border-color: var(--error-color, #db4437); }
 .inp[readonly] { opacity: 0.7; }
