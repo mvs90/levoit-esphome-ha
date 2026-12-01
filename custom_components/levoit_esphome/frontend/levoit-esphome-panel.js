@@ -128,6 +128,13 @@ const deviceShape = (model) => {
   return "core";
 };
 const isHumidifier = (model) => deviceShape(model) === "humidifier";
+// Add device's ESP choice: the XIAO boards from the top, shipped with the
+// panel (frontend/images), by the template's board
+const BOARD_IMAGES = {
+  seeed_xiao_esp32c3: "images/xiao-esp32c3.jpg",
+  seeed_xiao_esp32s3: "images/xiao-esp32s3.jpg",
+};
+const boardImageUrl = (board) => (BOARD_IMAGES[board] ? new URL(BOARD_IMAGES[board], import.meta.url).href : null);
 const deviceImage = (model) =>
   `<svg class="dev-img" viewBox="0 0 48 48" aria-hidden="true">${DEVICE_SHAPES[deviceShape(model)]}</svg>`;
 // The product photo of tuct/levoit over the drawing: the drawing shows while
@@ -1905,8 +1912,15 @@ class LevoitEsphomePanel extends HTMLElement {
     </button>`;
   }
 
-  _wzTile(inner) {
-    return `<span class="dev-tile">${inner}</span>`;
+  _wzTile(inner, size = "") {
+    return `<span class="dev-tile${size ? ` ${size}` : ""}">${inner}</span>`;
+  }
+
+  // a XIAO's photo over the chip icon (which shows while it loads); other boards: the icon
+  _wzBoardTile(board) {
+    const url = boardImageUrl(board);
+    if (!url) return this._wzTile(icon("memory"), "md");
+    return `<span class="dev-tile photo md board">${icon("memory")}<img src="${esc(url)}" alt="" loading="lazy"></span>`;
   }
 
   // the product photo from tuct/levoit over the line drawing: while it loads,
@@ -1973,7 +1987,7 @@ class LevoitEsphomePanel extends HTMLElement {
             "wz-variant",
             `data-file="${esc(v.file)}"`,
             a.variant === v.file,
-            this._wzTile(icon("memory")),
+            this._wzBoardTile(v.board),
             esc(v.title),
             `Board ${esc(v.board)} · a template config: follows tuct/levoit`,
           ),
@@ -1983,7 +1997,7 @@ class LevoitEsphomePanel extends HTMLElement {
         "wz-variant",
         `data-file="custom"`,
         a.variant === "custom",
-        this._wzTile(icon("pencil")),
+        this._wzTile(icon("pencil"), "md"),
         "Other ESP",
         "Your own board and UART pins · a custom config: never rewritten",
       );
