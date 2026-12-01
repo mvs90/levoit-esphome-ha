@@ -18,6 +18,8 @@ KNOWN_MODELS = frozenset(
         "CORE600S",
         "ELEVA300X",
         "EVERESTAIR",
+        "LV600S",
+        "OASISMIST450S",
         "SPROUT",
         "SUPERIOR6000S",
         "VITAL100S",

@@ -80,6 +80,24 @@ def test_config_names() -> None:
 
 
 @pytest.mark.usefixtures("patch_sources")
+@pytest.mark.parametrize("model", ["LV600S", "OASISMIST450S"])
+async def test_humidifier_model_sensor(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, model: str
+) -> None:
+    """The humidifiers on the levoit component are found by their model sensor."""
+    hass.config.components.add("esphome")
+    add_esphome_device(
+        hass, "bedroom-humidifier", NO_CONFIG_MAC, "Bedroom", "1.8.0 esphome", model=model
+    )
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+
+    result = await _controls(client, "bedroom-humidifier")
+    assert result["model"] == model
+    assert result["from_config"] is False
+
+
+@pytest.mark.usefixtures("patch_sources")
 async def test_without_config(hass: HomeAssistant, hass_ws_client: WebSocketGenerator) -> None:
     """No Device Builder config: the default names, older spellings and prefixes match."""
     hass.config.components.add("esphome")
