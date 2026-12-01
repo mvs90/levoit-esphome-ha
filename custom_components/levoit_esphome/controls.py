@@ -38,12 +38,17 @@ SUPPORTED_MODELS = frozenset(
         "VITAL200S",
         "EVERESTAIR",
         "ELEVA300X",
+        # humidifiers: what their humidifier entity does not cover
+        "OASISMIST450S",
+        "LV600S",
+        "SUPERIOR6000S",
     }
 )
 
 # ESPHome platform -> Home Assistant domain (ESPHome text sensors are sensors)
 PLATFORM_DOMAINS = {
     "fan": "fan",
+    "light": "light",
     "select": "select",
     "number": "number",
     "switch": "switch",
@@ -120,6 +125,25 @@ DEFAULT_NAMES: dict[str, tuple[str, ...]] = {
     "sensor.humidity": ("Humidity",),
     "binary_sensor.humidifying": ("Humidifying",),
     "binary_sensor.dry_active": ("Drying",),
+    # Humidifiers: the device page
+    "number.warm_level": ("Warm Mist Level", "Warm Level"),
+    "switch.auto_off": ("Auto Off",),
+    "binary_sensor.target_reached": ("Target Reached",),
+    "sensor.temperature": ("Temperature",),
+    "sensor.mist_level": ("Mist Level",),
+    "binary_sensor.water_tank_empty": ("Water Tank Empty",),
+    "binary_sensor.tank_removed": ("Tank Removed",),
+    "light.nightlight": ("Night Light",),
+    "select.auto_profile": ("Auto Profile",),
+    "select.humidity_subtype": ("Humidity Mode",),
+    "select.dry_level": ("Dry Level",),
+    "switch.auto_dry_power_off": ("Auto Dry (Power Off)",),
+    "switch.auto_dry_water_empty": ("Auto Dry (Water Empty)",),
+    # the OasisMist 450S's cleaning reminder (template entities in its config)
+    "switch.cleaning_reminder": ("Cleaning Reminder",),
+    "number.cleaning_interval": ("Cleaning Interval",),
+    "binary_sensor.cleaning_due": ("Cleaning Due",),
+    "button.cleaning_done": ("Cleaning Done",),
 }
 
 # Where a model names an entity differently; tried before DEFAULT_NAMES.
@@ -137,6 +161,14 @@ MODEL_NAMES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "OASISMIST450S": {
         "fan.humidifier": ("Humidifier",),
+    },
+    # The Superior 6000S's own names. Its "Timer Remaining" is a sensor in
+    # hours, matched as text_sensor.timer_duration_remaining (the page reads
+    # the unit).
+    "SUPERIOR6000S": {
+        "binary_sensor.water_tank_empty": ("Water Level",),
+        "binary_sensor.cover_open": ("Cover State",),
+        "binary_sensor.filter_low": ("Filter State",),
     },
 }
 

@@ -33,8 +33,9 @@ counts the purifiers running, off and offline, and names the one with the worst 
 
 Power, mode and speed with PM2.5, AQI and CADR on top, the air quality history
 over 12 hours to 30 days in one chart, and all the settings grouped:
-automatic, sleep, timer, display, filter.
-[More](docs/sidebar-page.md#device-page)
+automatic, sleep, timer, display, filter. The humidifiers get one too: mist
+level, warm mist, drying, the night light with its colour, timer, tank and
+cleaning reminder. [More](docs/sidebar-page.md#device-page)
 
 <img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/device-page.png?v=0.8.1" width="720" alt="A purifier's page: power, mode and speed, PM2.5, AQI and CADR, the 24 hour history and the settings">
 
