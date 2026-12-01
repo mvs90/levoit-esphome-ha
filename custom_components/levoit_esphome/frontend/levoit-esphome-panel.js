@@ -3778,7 +3778,8 @@ class LevoitEsphomePanel extends HTMLElement {
       <div class="sections">
         ${
           this._humidifier()
-            ? `${this._mistSection()}
+            ? `${this._targetSection()}
+        ${this._mistSection()}
         ${this._drySection()}
         ${this._timerSection()}
         ${this._nightLightSection()}
@@ -4056,21 +4057,19 @@ class LevoitEsphomePanel extends HTMLElement {
   // Power, mode and the mist level are the fan in the hero; the target, and
   // what the humidifier entity does not cover, below.
 
-  _mistSection() {
+  // The mode that runs to the target (as for the humidifier entity): Auto on
+  // the OasisMist 450S, Humidity on the LV600S and Superior 6000S. Named after it.
+  _targetSection() {
     const fan = this._pageFan();
     const mode = fan?.attributes?.preset_mode;
-    // the mode that runs to the target, as for the humidifier entity
     const targetMode = this._page.model === "OASISMIST450S" ? "Auto" : "Humidity";
-    return this._section("Humidity & mist", [
+    return this._section(targetMode, [
       this._slider(
         "number.humidity_target",
         "Target humidity",
         mode === targetMode ? `${targetMode} mists to this` : `Setting it switches a running unit to ${targetMode}`,
         { preset: fan ? { fan: fan.entity_id, mode: targetMode } : undefined },
       ),
-      this._stepper("number.warm_level", "Warm mist", "Heats the water for a warm mist", {
-        format: (v) => (v ? `Level ${formatNumber(v)}` : "Off"),
-      }),
       // the levoit component sends auto-off in Auto only (as the app does)
       this._toggle(
         "switch.auto_off",
@@ -4080,6 +4079,14 @@ class LevoitEsphomePanel extends HTMLElement {
       ),
       this._choices("select.humidity_subtype", "Humidity mode", ""),
       this._choices("select.auto_profile", "Auto profile", ""),
+    ]);
+  }
+
+  _mistSection() {
+    return this._section("Mist", [
+      this._stepper("number.warm_level", "Warm mist", "Heats the water for a warm mist", {
+        format: (v) => (v ? `Level ${formatNumber(v)}` : "Off"),
+      }),
     ]);
   }
 
