@@ -127,6 +127,7 @@ const deviceShape = (model) => {
   if (m.startsWith("AC0")) return "philips";
   return "core";
 };
+const isHumidifier = (model) => deviceShape(model) === "humidifier";
 const deviceImage = (model) =>
   `<svg class="dev-img" viewBox="0 0 48 48" aria-hidden="true">${DEVICE_SHAPES[deviceShape(model)]}</svg>`;
 // The product photo of tuct/levoit over the drawing: the drawing shows while
@@ -145,6 +146,16 @@ const parseDuration = (text) => {
     return m ? Number(m[1]) : 0;
   };
   return part(/(\d+)\s*h/) * 3600 + part(/(\d+)\s*min/) * 60 + part(/(\d+)\s*s\b/);
+};
+
+// minutes left on a timer: its text sensor ("1 h 30 min"), or a sensor in h / min
+const timerLeftMinutes = (st) => {
+  if (!st) return 0;
+  const unit = st.attributes?.unit_of_measurement;
+  const value = parseFloat(st.state);
+  if (unit === "h") return Number.isFinite(value) ? value * 60 : 0;
+  if (unit === "min") return Number.isFinite(value) ? value : 0;
+  return parseDuration(st.state) / 60;
 };
 
 const formatMinutes = (minutes) => {
@@ -178,6 +189,8 @@ const HISTORY_REFRESH_MS = 5 * 60e3;
 const HISTORY_SERIES = [
   { key: "sensor.pm25", title: "PM2.5", color: "pm", axis: "left", area: true },
   { key: "sensor.current_cadr", title: "CADR", color: "cadr", axis: "right" },
+  // humidifiers
+  { key: "sensor.humidity", title: "Humidity", color: "pm", axis: "left", area: true },
 ];
 // a group's page: its combined PM values on one left axis, its total CADR on
 // the right, and its level as the band (keys of the group's entities)
@@ -956,6 +969,17 @@ class LevoitEsphomePanel extends HTMLElement {
       // overview card: the mode dropdown
       preset.blur();
       await this._callService("fan", "set_preset_mode", preset.dataset.preset, { preset_mode: preset.value });
+      return;
+    }
+    const light = ev.target.closest("input[data-light]");
+    if (light) {
+      const value = light.value;
+      light.blur(); // let the page render the new value
+      const args =
+        light.dataset.lightAttr === "rgb_color"
+          ? { rgb_color: [1, 3, 5].map((i) => parseInt(value.slice(i, i + 2), 16)) }
+          : { brightness_pct: Number(value) };
+      await this._callService("light", "turn_on", light.dataset.light, args);
       return;
     }
     const input = ev.target.closest("input[data-number]");
@@ -2312,7 +2336,7 @@ class LevoitEsphomePanel extends HTMLElement {
     let offline = 0;
     let worst = null;
     for (const d of devices) {
-      const fan = this._dstate(d, "fan.fan");
+      const fan = this._dfan(d);
       if (!fan) continue;
       if (this._isOffline(d, fan)) {
         offline++;
@@ -2352,8 +2376,13 @@ class LevoitEsphomePanel extends HTMLElement {
     return entityId ? this._hass?.states?.[entityId] || null : null;
   }
 
+  // its fan: a purifier's, or a humidifier's (power, mode and mist level)
+  _dfan(d) {
+    return this._dstate(d, "fan.fan") || this._dstate(d, "fan.humidifier");
+  }
+
   _deviceCard(d) {
-    const fan = this._dstate(d, "fan.fan");
+    const fan = this._dfan(d);
     const on = fan?.state === "on";
     const a = fan?.attributes || {};
     const step = Number(a.percentage_step) || 25;
@@ -2392,7 +2421,7 @@ class LevoitEsphomePanel extends HTMLElement {
         ? `<div class="dc-controls">${speedButtons ? `<div class="segs" role="group" aria-label="Speed">${speedButtons}</div>` : ""}${modeSelect}</div>`
         : "";
     const timerLeft =
-      parseDuration(this._dstate(d, "text_sensor.timer_duration_remaining")?.state) / 60;
+      timerLeftMinutes(this._dstate(d, "text_sensor.timer_duration_remaining"));
     // the AQI dot: from the 1-4 level, else from the Eleva's index
     const levelSt = this._dstate(d, "sensor.aqi");
     const indexSt = this._dstate(d, "sensor.aqi_index");
@@ -2417,6 +2446,8 @@ class LevoitEsphomePanel extends HTMLElement {
       stat("sensor.pm25", "PM2.5"),
       stat(aqiKey, "AQI", dotLevel),
       stat("sensor.current_cadr", "CADR"),
+      stat("sensor.humidity", "Humidity"),
+      stat("number.humidity_target", "Target"),
     ].join("");
     const power = fan
       ? `<button class="power small${on ? " on" : ""}" aria-label="${on ? `Turn ${esc(d.title)} off` : `Turn ${esc(d.title)} on`}" title="${
@@ -3549,6 +3580,14 @@ class LevoitEsphomePanel extends HTMLElement {
     return entityId ? this._hass?.states?.[entityId] || null : null;
   }
 
+  _pageFan() {
+    return this._state("fan.fan") || this._state("fan.humidifier");
+  }
+
+  _humidifier() {
+    return isHumidifier(this._page?.model);
+  }
+
   _usable(st) {
     return Boolean(st) && st.state !== "unavailable" && st.state !== "unknown";
   }
@@ -3730,20 +3769,36 @@ class LevoitEsphomePanel extends HTMLElement {
       ${this._groupBanner()}
       ${this._historyCard()}
       <div class="sections">
-        ${this._autoSection()}
+        ${
+          this._humidifier()
+            ? `${this._mistSection()}
+        ${this._drySection()}
+        ${this._timerSection()}
+        ${this._nightLightSection()}
+        ${this._displaySection()}
+        ${this._waterSection()}
+        ${this._filterSection()}`
+            : `${this._autoSection()}
         ${this._sleepSection()}
         ${this._quietSection()}
         ${this._timerSection()}
         ${this._displaySection()}
-        ${this._filterSection()}
+        ${this._filterSection()}`
+        }
         ${this._infoSection()}
       </div>`;
   }
 
   _alerts() {
     const alerts = [];
+    const noun = this._humidifier() ? "humidifier" : "purifier";
     if (this._state("binary_sensor.cover_open")?.state === "on")
-      alerts.push("The cover is open: the purifier stays off until it is closed.");
+      alerts.push(`The cover is open: the ${noun} stays off until it is closed.`);
+    if (this._state("binary_sensor.tank_removed")?.state === "on") alerts.push("The water tank is out.");
+    else if (this._state("binary_sensor.water_tank_empty")?.state === "on")
+      alerts.push("The water tank is empty: refill it.");
+    if (this._state("binary_sensor.cleaning_due")?.state === "on")
+      alerts.push("Time to clean the tank. Press Cleaning done below afterwards.");
     const error = this._state("text_sensor.error_message");
     if (this._usable(error) && !/^ok$/i.test(error.state)) alerts.push(`Error: ${error.state}`);
     if (this._state("binary_sensor.filter_low")?.state === "on")
@@ -3752,7 +3807,8 @@ class LevoitEsphomePanel extends HTMLElement {
   }
 
   _hero() {
-    const fan = this._state("fan.fan");
+    const fan = this._pageFan();
+    const humid = this._humidifier();
     const levelSt = this._state("sensor.aqi");
     const level = this._usable(levelSt) ? aqiLevel(levelSt.state) : null;
     const tiles = [
@@ -3763,6 +3819,9 @@ class LevoitEsphomePanel extends HTMLElement {
       this._tile("sensor.aqi", "AQI", { level }),
       this._tile("sensor.aqi_index", "AQI index"),
       this._tile("sensor.current_cadr", "CADR now"),
+      this._tile("sensor.humidity", "Humidity"),
+      this._tile("sensor.temperature", "Temperature"),
+      this._tile("sensor.mist_level", "Mist now"),
     ].join("");
     let controls = "";
     if (fan) {
@@ -3773,16 +3832,21 @@ class LevoitEsphomePanel extends HTMLElement {
       const count = Math.max(1, Math.round(100 / step));
       const level = on ? Math.round((Number(a.percentage) || 0) / step) : 0;
       const turbo = this._page.model === "ELEVA300X";
-      const speedName = (n) => (turbo && n === count ? "Turbo" : `Speed ${n}`);
+      const speedName = (n) => (turbo && n === count ? "Turbo" : humid ? `Mist ${n}` : `Speed ${n}`);
       // what it is doing, in words: "Running · Auto · Room Size · off in 1 h"
       const offline = !usable && fan.state !== "off";
       const autoMode = this._state("select.auto_mode");
-      const timerLeft = parseDuration(this._state("text_sensor.timer_duration_remaining")?.state) / 60;
+      const timerLeft = timerLeftMinutes(this._state("text_sensor.timer_duration_remaining"));
       const doing = [];
       if (on) {
         if (a.preset_mode) doing.push(a.preset_mode);
         if (a.preset_mode === "Auto" && this._usable(autoMode)) doing.push(autoMode.state);
         else if ((!a.preset_mode || a.preset_mode === "Manual") && level) doing.push(speedName(level));
+        // a humidifier's target mode: the humidity it runs to
+        const target = this._number("number.humidity_target");
+        if (humid && (a.preset_mode === "Auto" || a.preset_mode === "Humidity") && target !== null)
+          doing.push(`to ${formatNumber(target)} %`);
+        if (this._state("binary_sensor.target_reached")?.state === "on") doing.push("target reached");
         if (timerLeft > 0) doing.push(`off in ${formatMinutes(timerLeft)}`);
       }
       const status = offline ? "Offline" : on ? "Running" : "Off";
@@ -3828,7 +3892,7 @@ class LevoitEsphomePanel extends HTMLElement {
           }</div>
           <div class="hero-segs">
             ${presets ? `<div class="segs" role="group" aria-label="Mode">${presets}</div>` : ""}
-            <div class="segs${manual ? "" : " dim"}" role="group" aria-label="Speed">${speeds}</div>
+            <div class="segs${manual ? "" : " dim"}" role="group" aria-label="${humid ? "Mist level" : "Speed"}">${speeds}</div>
           </div>
         </div>
       </div>`;
@@ -3930,16 +3994,18 @@ class LevoitEsphomePanel extends HTMLElement {
   _timerSection() {
     const timer = this._state("number.timer");
     if (!timer) return "";
-    const left = parseDuration(this._state("text_sensor.timer_duration_remaining")?.state) / 60;
+    const left = timerLeftMinutes(this._state("text_sensor.timer_duration_remaining"));
     const total = parseDuration(this._state("text_sensor.timer_duration_initial")?.state) / 60;
     const running = left > 0;
-    const max = Number(timer.attributes.max) || 1440;
+    // the timer number counts minutes, or hours on the Superior 6000S
+    const hours = timer.attributes.unit_of_measurement === "h";
+    const max = (Number(timer.attributes.max) || (hours ? 12 : 1440)) * (hours ? 60 : 1);
     const usable = this._usable(timer);
-    // whole minutes the timer number takes, up to its max
-    const presets = [30, 60, 120, 240, 480, 720].filter((m) => m <= max);
+    // whole minutes (hours) the timer number takes, up to its max
+    const presets = (hours ? [60, 120, 240, 480, 720] : [30, 60, 120, 240, 480, 720]).filter((m) => m <= max);
     const set = (minutes, text, cls) =>
       `<button class="${cls}" ${usable ? "" : "disabled"} ${this._svc("number", "set_value", timer.entity_id, {
-        value: minutes,
+        value: hours ? minutes / 60 : minutes,
       })}>${esc(text)}</button>`;
     const status = running
       ? `<div class="timer-run">
@@ -3948,7 +4014,9 @@ class LevoitEsphomePanel extends HTMLElement {
           }</span></div>
           ${total ? `<div class="bar"><span style="width:${Math.min(100, Math.round((left / total) * 100))}%"></span></div>` : ""}
         </div>`
-      : `<div class="muted pad">No timer running. Pick a time to turn the purifier off.</div>`;
+      : `<div class="muted pad">No timer running. Pick a time to turn the ${
+          this._humidifier() ? "humidifier" : "purifier"
+        } off.</div>`;
     return this._section(
       "Timer",
       [
@@ -3974,6 +4042,134 @@ class LevoitEsphomePanel extends HTMLElement {
       this._toggle("switch.aqi_ring_dim", "Dim the AQI ring", ""),
       this._toggle("switch.mute", "Mute", "No beeps from the panel"),
       this._toggle("switch.child_lock", "Child lock", "The buttons on the purifier do nothing"),
+    ]);
+  }
+
+  // --- device page: humidifier sections ----------------------------------------
+  // What the humidifier entity does not cover. Power, mode and the mist level
+  // are the fan in the hero; the target is in its status there.
+
+  _mistSection() {
+    const mode = this._pageFan()?.attributes?.preset_mode;
+    return this._section("Mist", [
+      this._stepper("number.warm_level", "Warm mist", "Heats the water for a warm mist", {
+        format: (v) => (v ? `Level ${formatNumber(v)}` : "Off"),
+      }),
+      // the levoit component sends auto-off in Auto only (as the app does)
+      this._toggle(
+        "switch.auto_off",
+        "Auto off",
+        mode === "Auto" ? "Stop misting at the target, the humidifier stays on" : "Only in Auto",
+        { dim: mode !== "Auto" },
+      ),
+      this._choices("select.humidity_subtype", "Humidity mode", ""),
+      this._choices("select.auto_profile", "Auto profile", ""),
+    ]);
+  }
+
+  // Superior 6000S
+  _drySection() {
+    const word = (state) => (state === "on" ? "Drying" : "No");
+    return this._section("Drying", [
+      this._readout("binary_sensor.dry_active", "Now", { format: word }),
+      this._choices("select.dry_level", "Dry level", ""),
+      this._toggle("switch.auto_dry_power_off", "When switched off", "Dry automatically after power off"),
+      this._toggle("switch.auto_dry_water_empty", "When the tank runs empty", "Dry automatically when the water runs out"),
+    ]);
+  }
+
+  // an RGB light: on / off, brightness and colour, as far as the light supports them
+  _nightLightSection() {
+    const st = this._state("light.nightlight");
+    if (!st) return "";
+    const a = st.attributes;
+    const on = st.state === "on";
+    const off = !this._usable(st);
+    const modes = a.supported_color_modes || [];
+    const colour = modes.some((m) => ["rgb", "rgbw", "rgbww", "hs", "xy"].includes(m));
+    const dimmable = colour || modes.some((m) => m !== "onoff");
+    const rgb = Array.isArray(a.rgb_color) ? a.rgb_color : null;
+    const hex = rgb ? `#${rgb.map((v) => Math.round(v).toString(16).padStart(2, "0")).join("")}` : "#ffffff";
+    const pct = on && a.brightness != null ? Math.max(1, Math.round(a.brightness / 2.55)) : null;
+    const rows = [
+      this._setting(
+        "Night light",
+        "",
+        `<button class="switch${on ? " on" : ""}" role="switch" aria-checked="${on}" aria-label="Night light" ${
+          off ? "disabled" : ""
+        } ${this._svc("light", on ? "turn_off" : "turn_on", st.entity_id)}><span></span></button>`,
+      ),
+    ];
+    if (dimmable)
+      rows.push(
+        this._setting(
+          "Brightness",
+          "",
+          `<div class="slider"><input type="range" min="1" max="100" step="1" value="${esc(pct ?? 100)}" data-light="${esc(
+            st.entity_id,
+          )}" data-light-attr="brightness_pct" aria-label="Brightness" ${off ? "disabled" : ""}><span class="val">${
+            pct === null ? "—" : `${pct} %`
+          }</span></div>`,
+          !on,
+        ),
+      );
+    if (colour) {
+      // the colours the panel's light button cycles through (OasisMist 450S)
+      const swatches = [
+        [206, 112, 204],
+        [50, 255, 3],
+        [67, 135, 237],
+      ]
+        .map(
+          (c) =>
+            `<button class="swatch" style="background:rgb(${c.join(",")})" aria-label="Colour ${c.join(" ")}" ${
+              off ? "disabled" : ""
+            } ${this._svc("light", "turn_on", st.entity_id, { rgb_color: c })}></button>`,
+        )
+        .join("");
+      rows.push(
+        this._setting(
+          "Colour",
+          "",
+          `<div class="colours">${swatches}<input type="color" value="${esc(hex)}" data-light="${esc(
+            st.entity_id,
+          )}" data-light-attr="rgb_color" aria-label="Pick a colour" ${off ? "disabled" : ""}></div>`,
+        ),
+      );
+    }
+    return this._section("Night light", rows);
+  }
+
+  _waterSection() {
+    const word = (onText, offText) => (state) => (state === "on" ? onText : offText);
+    const done = this._state("button.cleaning_done");
+    const reminder = this._state("switch.cleaning_reminder");
+    const off = Boolean(reminder) && reminder.state !== "on";
+    return this._section("Water & cleaning", [
+      this._readout("binary_sensor.tank_removed", "Tank", { format: word("Removed", "In place") }),
+      this._readout("binary_sensor.water_tank_empty", "Water", { format: word("Empty", "OK") }),
+      this._toggle(
+        "switch.cleaning_reminder",
+        "Cleaning reminder",
+        "Due after the interval, if the tank had water when it last ran",
+      ),
+      this._stepper("number.cleaning_interval", "Every", "", {
+        dim: off,
+        format: (v) => `${formatNumber(v)} day${v === 1 ? "" : "s"}`,
+      }),
+      this._readout("binary_sensor.cleaning_due", "Cleaning", { format: word("Due", "Not due") }),
+      done
+        ? this._setting(
+            "Tank cleaned?",
+            "Starts the interval again",
+            `<button class="btn" ${this._usable(done) || done.state === "unknown" ? "" : "disabled"} ${this._svc(
+              "button",
+              "press",
+              done.entity_id,
+              {},
+            )}>Cleaning done</button>`,
+          )
+        : "",
     ]);
   }
 
@@ -4800,6 +4996,10 @@ details.section[open] > summary { padding-bottom: 8px; }
 .slider input { width: 160px; accent-color: var(--primary-color); }
 .val { font-variant-numeric: tabular-nums; min-width: 64px; text-align: right; font-size: 14px; }
 .stepper { display: inline-flex; align-items: center; gap: 6px; }
+.colours { display: inline-flex; align-items: center; gap: 8px; }
+.colours .swatch { width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--divider-color, rgba(127, 127, 127, 0.3)); padding: 0; cursor: pointer; }
+.colours .swatch:disabled { opacity: 0.4; cursor: default; }
+.colours input[type="color"] { width: 34px; height: 28px; padding: 0; border: none; background: none; cursor: pointer; }
 .stepper .val { min-width: 80px; text-align: center; }
 .step { width: 40px; height: 40px; border-radius: 50%; cursor: pointer; font: inherit; font-size: 18px; line-height: 1;
   border: 1px solid var(--divider-color); background: none; color: var(--primary-text-color); }

@@ -35,12 +35,34 @@ room size only when it applies), *Sleep* (the Vital 200S custom profile: quick
 clean, sleep, then daytime mode), *Quiet period* (Eleva 300X, start and end as
 times), *Timer* (quick picks and the time left), *Display & panel*, *Filter*
 (life %, lifetime, reset) and *Info*. For the Core 200S / 300S / 400S / 600S,
-Vital 100S / 200S, Everest Air and Eleva 300X; other models link to Home
-Assistant's device page. It needs no Device Builder config: the settings are
+Vital 100S / 200S, Everest Air and Eleva 300X, and the humidifiers (below);
+other models link to Home Assistant's device page. It needs no Device Builder config: the settings are
 found by their entity names, as the tuct/levoit configs name them (or as the
 device's config does, when there is one).
 
 <img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/device-page.png?v=0.6.8" width="720" alt="A device page: power, mode and speed, PM2.5, AQI and CADR, the 24 hour history in one chart, and the settings">
+
+### Humidifiers
+
+The OasisMist 450S, LV600S and Superior 6000S have a page too, for what their
+[humidifier entity](entities.md#humidifier) does not cover. On top: power, the
+mode and the mist level (the fan's speeds, 1–9 on the OasisMist 450S), what it does ("Auto · to 55
+%", "target reached"), humidity, temperature and the running mist level, and
+the humidity history. Alerts for a removed or empty tank and a due cleaning.
+Then:
+
+| Section | What | Models |
+|---|---|---|
+| *Mist* | warm mist (off, 1–3), auto off (in Auto only), humidity mode, auto profile | as the model has them |
+| *Drying* | drying now, dry level, auto dry after power off and when the water runs out | Superior 6000S |
+| *Timer* | quick picks and the time left; in hours on the Superior 6000S | all |
+| *Night light* | on / off, brightness, colour: the panel's three colours or any other | OasisMist 450S |
+| *Display & panel* | display, child lock | as the model has them |
+| *Water & cleaning* | tank in place, water, the cleaning reminder with its interval, *Cleaning done* | tank and water as the model reports them; the reminder on the OasisMist 450S |
+| *Filter* | life %, lifetime, reset | Superior 6000S |
+
+The night light stays a Home Assistant light entity; the page only calls it.
+
 
 ## Dashboard cards
 

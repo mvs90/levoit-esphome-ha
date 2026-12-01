@@ -65,6 +65,7 @@ def test_config_names() -> None:
     """Names of levoit entities only, per key; the fan has no type."""
     config = {
         "fan": [{"platform": "levoit", "name": "Purifier"}],
+        "light": [{"platform": "levoit", "type": "nightlight", "name": "Glow"}],
         "select": [
             {"platform": "levoit", "type": "auto_mode", "name": "Auto"},
             {"platform": "template", "name": "Other"},
@@ -74,6 +75,7 @@ def test_config_names() -> None:
     }
     assert config_names(config) == {
         "fan.fan": "Purifier",
+        "light.nightlight": "Glow",
         "select.auto_mode": "Auto",
         "text_sensor.esp_version": "ESP Version",
     }
@@ -170,6 +172,96 @@ async def test_names_from_config(
     assert result["from_config"] is True
     assert result["controls"]["select.auto_mode"] == ids["select.smart_mode"]
     assert result["controls"]["fan.fan"] == ids["fan.fan"]
+
+
+@pytest.mark.usefixtures("patch_sources")
+async def test_oasismist_page(hass: HomeAssistant, hass_ws_client: WebSocketGenerator) -> None:
+    """The OasisMist 450S has a page: its fan, warm mist, night light and cleaning reminder."""
+    hass.config.components.add("esphome")
+    add_esphome_device(
+        hass,
+        "bedroom-humidifier",
+        NO_CONFIG_MAC,
+        "Bedroom",
+        "1.9.0 esphome",
+        model="OASISMIST450S",
+    )
+    ids = _add_entities(
+        hass,
+        NO_CONFIG_MAC,
+        {
+            "fan.humidifier": "Humidifier",
+            "light.night_light": "Night Light",
+            "number.warm_mist_level": "Warm Mist Level",
+            "number.timer": "Timer",
+            "switch.auto_off": "Auto Off",
+            "binary_sensor.tank_removed": "Tank Removed",
+            "binary_sensor.water_tank_empty": "Water Tank Empty",
+            "switch.cleaning_reminder": "Cleaning Reminder",
+            "number.cleaning_interval": "Cleaning Interval",
+            "binary_sensor.cleaning_due": "Cleaning Due",
+            "button.cleaning_done": "Cleaning Done",
+        },
+    )
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+
+    result = await _controls(client, "bedroom-humidifier")
+    assert result["supported"] is True
+    controls = result["controls"]
+    assert controls["fan.humidifier"] == ids["fan.humidifier"]
+    assert "fan.fan" not in controls
+    assert controls["light.nightlight"] == ids["light.night_light"]
+    assert controls["number.warm_level"] == ids["number.warm_mist_level"]
+    assert controls["number.timer"] == ids["number.timer"]
+    assert controls["switch.auto_off"] == ids["switch.auto_off"]
+    assert controls["binary_sensor.tank_removed"] == ids["binary_sensor.tank_removed"]
+    assert controls["binary_sensor.water_tank_empty"] == ids["binary_sensor.water_tank_empty"]
+    assert controls["switch.cleaning_reminder"] == ids["switch.cleaning_reminder"]
+    assert controls["number.cleaning_interval"] == ids["number.cleaning_interval"]
+    assert controls["binary_sensor.cleaning_due"] == ids["binary_sensor.cleaning_due"]
+    assert controls["button.cleaning_done"] == ids["button.cleaning_done"]
+
+
+@pytest.mark.usefixtures("patch_sources")
+async def test_superior_page(hass: HomeAssistant, hass_ws_client: WebSocketGenerator) -> None:
+    """Superior 6000S: its own names for the water, cover and filter sensors, and drying."""
+    hass.config.components.add("esphome")
+    add_esphome_device(
+        hass,
+        "living-humidifier",
+        NO_CONFIG_MAC,
+        "Living",
+        "1.9.0 esphome",
+        model="SUPERIOR6000S",
+    )
+    ids = _add_entities(
+        hass,
+        NO_CONFIG_MAC,
+        {
+            "fan.fan": "Fan",
+            "binary_sensor.water_level": "Water Level",
+            "binary_sensor.cover_state": "Cover State",
+            "binary_sensor.filter_state": "Filter State",
+            "select.dry_level": "Dry Level",
+            "switch.auto_dry_power_off": "Auto Dry (Power Off)",
+            "sensor.timer_remaining": "Timer Remaining",
+        },
+    )
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+
+    result = await _controls(client, "living-humidifier")
+    assert result["supported"] is True
+    controls = result["controls"]
+    assert controls["fan.fan"] == ids["fan.fan"]
+    assert controls["binary_sensor.water_tank_empty"] == ids["binary_sensor.water_level"]
+    assert controls["binary_sensor.cover_open"] == ids["binary_sensor.cover_state"]
+    assert controls["binary_sensor.filter_low"] == ids["binary_sensor.filter_state"]
+    assert controls["select.dry_level"] == ids["select.dry_level"]
+    assert controls["switch.auto_dry_power_off"] == ids["switch.auto_dry_power_off"]
+    # a sensor in hours there; the page reads its unit
+    assert controls["text_sensor.timer_duration_remaining"] == ids["sensor.timer_remaining"]
 
 
 @pytest.mark.usefixtures("patch_sources")
