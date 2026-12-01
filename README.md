@@ -182,6 +182,7 @@ model, with your board and pins.
 | Levoit Core 600S | ✓ | ✓ | not tested yet |
 | Levoit Eleva 300X | | ✓ | not tested yet (stock ESP32-C3) |
 | Levoit Everest Air | ✓ | ✓ | not tested yet |
+| Levoit OasisMist 450S | ✓ | ✓ | not tested yet (until the next component release, pick the `main` channel) |
 | Levoit Superior 6000S | | ✓ | not tested yet |
 | Levoit Vital 100S | ✓ | ✓ | not tested yet (stock ESP32-C3) |
 | Levoit Vital 200S | ✓ | ✓ | not tested yet (stock ESP32-C3) |
