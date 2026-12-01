@@ -30,6 +30,31 @@ Installing and compiling need the config.
 | **Device Builder config** | The config file the device is built from |
 | **Config type** | `original` / `xiao_c3` / `c3` / `s3`: made from a template; `custom`: your own config |
 
+## Humidifier
+
+ESPHome has no humidifier entity, so a humidifier's ESPHome device shows a
+fan, a target humidity number and a humidity sensor. For the Levoit
+humidifiers the integration adds a **humidifier** entity (named like the
+device) that puts them together, for Home Assistant's humidifier card, voice
+assistants and HomeKit. It only calls the ESPHome entities' own services.
+
+| Humidifier | From the ESPHome entity |
+|---|---|
+| On / off | the fan |
+| Target humidity, its range | the target number (*Target Humidity*; *Humidity Target* on the Superior 6000S, *Target Humidity Preset* on the LV600S) |
+| Current humidity | *Humidity* |
+| Mode, available modes | the fan's presets: Manual / Auto (OasisMist 450S), Manual / Sleep / Humidity (LV600S), the Superior 6000S's presets |
+| Action | off, *drying* while *Drying* is on (Superior 6000S), *humidifying* or *idle* from *Humidifying* |
+
+A new target switches a running humidifier to the mode that follows it first,
+as the app does: **Auto** on the OasisMist 450S, **Humidity** on the Superior
+6000S and the LV600S. A humidifier that is off only gets the new target, so
+moving the slider does not start it.
+
+The entities are found by their names, as on the device page: the names in
+the device's config when the integration has read one, else the names the
+[tuct/levoit](https://github.com/tuct/levoit) configs use.
+
 A newer **ESPHome** version is already offered by Home Assistant's own ESPHome
 firmware update; this integration adds the component version.
 

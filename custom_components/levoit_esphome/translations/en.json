@@ -139,6 +139,9 @@
     },
     "channel_failed": {
       "message": "Changing the channel in {configuration} failed: {error}"
+    },
+    "humidifier_entity_missing": {
+      "message": "The {entity} entity of this humidifier was not found on its ESPHome device."
     }
   },
   "config_subentries": {

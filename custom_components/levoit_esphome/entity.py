@@ -72,13 +72,22 @@ def async_add_per_device(
     coordinator: LevoitEsphomeCoordinator,
     async_add_entities: AddConfigEntryEntitiesCallback,
     factory: Callable[[LevoitEsphomeCoordinator, str], Iterable[Entity]],
+    include: Callable[[LevoitDevice], bool] | None = None,
 ) -> Callable[[], None]:
-    """Add entities for every device, now and when new devices show up."""
+    """Add entities for every device, now and when new devices show up.
+
+    With `include`, only for the devices it accepts, checked again on every
+    update: a device's model can become known after the device itself.
+    """
     known: set[str] = set()
 
     @callback
     def _add_new() -> None:
-        new = [name for name in coordinator.data.devices if name not in known]
+        new = [
+            name
+            for name, device in coordinator.data.devices.items()
+            if name not in known and (include is None or include(device))
+        ]
         if not new:
             return
         known.update(new)
