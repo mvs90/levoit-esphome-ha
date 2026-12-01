@@ -987,6 +987,12 @@ class LevoitEsphomePanel extends HTMLElement {
       // device page slider or time: set the number entity
       const value = input.type === "time" ? timeToHours(input.value) : Number(input.value);
       input.blur(); // let the page render the new value
+      // a humidifier's target: a running unit goes to the mode that follows it
+      // first, as the humidifier entity does
+      const fan = input.dataset.modeFan ? this._hass?.states?.[input.dataset.modeFan] : null;
+      if (fan && fan.state === "on" && fan.attributes.preset_mode !== input.dataset.mode
+        && (fan.attributes.preset_modes || []).includes(input.dataset.mode))
+        await this._callService("fan", "set_preset_mode", fan.entity_id, { preset_mode: input.dataset.mode });
       await this._callService("number", "set_value", input.dataset.number, { value });
       if (input.dataset.also)
         await this._callService("number", "set_value", input.dataset.also, { value });
@@ -3647,8 +3653,9 @@ class LevoitEsphomePanel extends HTMLElement {
     return this._setting(label, hint, `<div class="segs">${buttons}</div>`, dim);
   }
 
-  // `also`: a second number entity set to the same value (see the room size)
-  _slider(key, label, hint, { dim = false, unit, also } = {}) {
+  // `also`: a second number entity set to the same value (see the room size);
+  // `preset`: {fan, mode}, a running fan goes to that mode first (a humidifier's target)
+  _slider(key, label, hint, { dim = false, unit, also, preset } = {}) {
     const st = this._state(key);
     if (!st) return "";
     const alsoEntity = also ? this._page?.controls?.[also] : null;
@@ -3664,7 +3671,7 @@ class LevoitEsphomePanel extends HTMLElement {
         a.step || 1,
       )}" value="${esc(known ? value : a.min)}" data-number="${esc(st.entity_id)}"${
         alsoEntity ? ` data-also="${esc(alsoEntity)}"` : ""
-      } aria-label="${esc(
+      }${preset ? ` data-mode-fan="${esc(preset.fan)}" data-mode="${esc(preset.mode)}"` : ""} aria-label="${esc(
         label,
       )}" ${off ? "disabled" : ""}><span class="val">${esc(shown)}</span></div>`,
       dim,
@@ -3771,7 +3778,8 @@ class LevoitEsphomePanel extends HTMLElement {
       <div class="sections">
         ${
           this._humidifier()
-            ? `${this._mistSection()}
+            ? `${this._targetSection()}
+        ${this._mistSection()}
         ${this._drySection()}
         ${this._timerSection()}
         ${this._nightLightSection()}
@@ -4046,15 +4054,22 @@ class LevoitEsphomePanel extends HTMLElement {
   }
 
   // --- device page: humidifier sections ----------------------------------------
-  // What the humidifier entity does not cover. Power, mode and the mist level
-  // are the fan in the hero; the target is in its status there.
+  // Power, mode and the mist level are the fan in the hero; the target, and
+  // what the humidifier entity does not cover, below.
 
-  _mistSection() {
-    const mode = this._pageFan()?.attributes?.preset_mode;
-    return this._section("Mist", [
-      this._stepper("number.warm_level", "Warm mist", "Heats the water for a warm mist", {
-        format: (v) => (v ? `Level ${formatNumber(v)}` : "Off"),
-      }),
+  // The mode that runs to the target (as for the humidifier entity): Auto on
+  // the OasisMist 450S, Humidity on the LV600S and Superior 6000S. Named after it.
+  _targetSection() {
+    const fan = this._pageFan();
+    const mode = fan?.attributes?.preset_mode;
+    const targetMode = this._page.model === "OASISMIST450S" ? "Auto" : "Humidity";
+    return this._section(targetMode, [
+      this._slider(
+        "number.humidity_target",
+        "Target humidity",
+        mode === targetMode ? `${targetMode} mists to this` : `Setting it switches a running unit to ${targetMode}`,
+        { preset: fan ? { fan: fan.entity_id, mode: targetMode } : undefined },
+      ),
       // the levoit component sends auto-off in Auto only (as the app does)
       this._toggle(
         "switch.auto_off",
@@ -4064,6 +4079,14 @@ class LevoitEsphomePanel extends HTMLElement {
       ),
       this._choices("select.humidity_subtype", "Humidity mode", ""),
       this._choices("select.auto_profile", "Auto profile", ""),
+    ]);
+  }
+
+  _mistSection() {
+    return this._section("Mist", [
+      this._stepper("number.warm_level", "Warm mist", "Heats the water for a warm mist", {
+        format: (v) => (v ? `Level ${formatNumber(v)}` : "Off"),
+      }),
     ]);
   }
 
