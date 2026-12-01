@@ -83,6 +83,14 @@ after a restart.
 
 <img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/group-page.png?v=0.8.1" width="720" alt="A group's page: power, Auto or Manual and level 1 to 4, tiles for PM2.5, AQI index and CADR, the history with the level as a band, and its purifiers">
 
+### Humidifiers as humidifiers
+
+The Levoit humidifiers (OasisMist 450S, LV600S, Superior 6000S) get a
+Home Assistant **humidifier** entity: on / off, target and current humidity,
+the modes, and whether it is humidifying. A new target switches a running
+unit to the mode that follows it (Auto or Humidity), as the app does.
+[More](docs/entities.md#humidifier)
+
 ### Firmware updates
 
 Every ESPHome device built with the `levoit` or `philips` component is found
@@ -174,6 +182,7 @@ model, with your board and pins.
 | Levoit Core 600S | ✓ | ✓ | not tested yet |
 | Levoit Eleva 300X | | ✓ | not tested yet (stock ESP32-C3) |
 | Levoit Everest Air | ✓ | ✓ | not tested yet |
+| Levoit OasisMist 450S | ✓ | ✓ | not tested yet (until the next component release, pick the `main` channel) |
 | Levoit Superior 6000S | | ✓ | not tested yet |
 | Levoit Vital 100S | ✓ | ✓ | not tested yet (stock ESP32-C3) |
 | Levoit Vital 200S | ✓ | ✓ | not tested yet (stock ESP32-C3) |
@@ -193,7 +202,7 @@ model, with your board and pins.
 | [Sidebar page and dashboard cards](docs/sidebar-page.md) | The Devices tab, the device page with its history and settings, and the purifier, group and list cards |
 | [Purifier groups](docs/groups.md) | Making a group, how *Auto* follows the air, and the group's fan entity |
 | [Manage and update](docs/updates.md) | The Updates & config tab, extra or original ESP, *Add device*, encrypted OTA, and how an update reaches the purifier |
-| [Entities per purifier](docs/entities.md) | What the integration adds for each purifier |
+| [Entities per purifier](docs/entities.md) | What the integration adds for each purifier, and the humidifier entity |
 | [Development](docs/development.md) | Tests, and how the README screenshots are made |
 
 The firmware, the device configs and the wiring guides live in

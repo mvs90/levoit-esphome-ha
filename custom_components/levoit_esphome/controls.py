@@ -113,6 +113,13 @@ DEFAULT_NAMES: dict[str, tuple[str, ...]] = {
     "text_sensor.mcu_version": ("MCU Version",),
     "text_sensor.esp_version": ("ESP Version",),
     "text_sensor.model": ("Model",),
+    # Humidifiers (the humidifier entity). The Superior 6000S's fan is "Fan"
+    # (fan.fan); the others call it "Humidifier", see MODEL_NAMES
+    "fan.humidifier": (),
+    "number.humidity_target": ("Target Humidity", "Humidity Target"),
+    "sensor.humidity": ("Humidity",),
+    "binary_sensor.humidifying": ("Humidifying",),
+    "binary_sensor.dry_active": ("Drying",),
 }
 
 # Where a model names an entity differently; tried before DEFAULT_NAMES.
@@ -121,6 +128,15 @@ MODEL_NAMES: dict[str, dict[str, tuple[str, ...]]] = {
     "ELEVA300X": {
         "sensor.aqi_index": ("AQI",),
         "sensor.aqi": ("Air Quality Level",),
+    },
+    # Their fan is not "Fan", so not fan.fan: purifier groups take fan.fan.
+    # The LV600S target is a template number in lv600s-controls.yaml.
+    "LV600S": {
+        "fan.humidifier": ("Humidifier",),
+        "number.humidity_target": ("Target Humidity Preset",),
+    },
+    "OASISMIST450S": {
+        "fan.humidifier": ("Humidifier",),
     },
 }
 
