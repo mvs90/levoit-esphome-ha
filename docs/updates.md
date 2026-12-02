@@ -193,7 +193,7 @@ template are listed with a link to their guide. The guided page then carries on:
 
 **2. ESP**
 
-<img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/add-device-2-esp.png?v=0.8.1" width="720" alt="Which ESP for the Levoit Core 300S: original ESP, Seeed XIAO ESP32-S3, Seeed XIAO ESP32-C3, or Other ESP with your own board and pins">
+<img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/add-device-2-esp.png?v=0.10.0" width="720" alt="Which ESP for the Levoit Core 300S, with Seeed XIAO ESP32-S3 picked: the guide's three steps as links (take it apart, add your own ESP32, put it back together) and the wiring diagram for the S3 on the board photo">
 
 **3. Device**
 
