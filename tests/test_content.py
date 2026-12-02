@@ -128,3 +128,67 @@ def test_photo_for() -> None:
     assert photo_for("VITAL100S", content, TEMPLATES) is None
     assert photo_for(None, content, TEMPLATES) is None
     assert photo_for("CORE300S", {}, TEMPLATES) is None
+
+
+def test_sections_and_wiring() -> None:
+    """Guide steps become heading links, wiring per variant image URLs; the rest is dropped."""
+    entry = {
+        "id": "levoit-oasismist-450s",
+        "title": "OasisMist 450S",
+        "photo": "docs/images/devices/levoit-oasismist-450s.jpg",
+        "guide": "devices/levoit-oasismist-450s",
+        "status": "tested",
+        "summary": "Warm and cool mist",
+        "open": "easy",
+        "routes": ["flash", "add_esp"],
+        "sections": {
+            "disassembly": "2-disassembly",
+            "flash": "3-flash-the-original-esp32",
+            "add_esp": "4-add-your-own-esp32-recommended",
+            "assembly": "5-assembly",
+            "other": "6-more",
+            "bad": "../x",
+        },
+        "wiring": {
+            "original": "devices/levoit-oasismist-450s/images/wiring-flash.jpg",
+            "xiao_c3": "devices/levoit-oasismist-450s/images/wiring-xiao-c3.jpg",
+            "s3": "../outside.jpg",
+            "custom": "devices/x.jpg",
+        },
+    }
+    content = parse_content({"version": 1, "devices": [entry]})["levoit-oasismist-450s"]
+    readme = "https://github.com/tuct/levoit/blob/main/devices/levoit-oasismist-450s/README.md"
+    assert content.sections == {
+        "disassembly": f"{readme}#2-disassembly",
+        "flash": f"{readme}#3-flash-the-original-esp32",
+        "add_esp": f"{readme}#4-add-your-own-esp32-recommended",
+        "assembly": f"{readme}#5-assembly",
+    }
+    raw = "https://raw.githubusercontent.com/tuct/levoit/main/devices/levoit-oasismist-450s/images"
+    assert content.wiring == {
+        "original": f"{raw}/wiring-flash.jpg",
+        "xiao_c3": f"{raw}/wiring-xiao-c3.jpg",
+    }
+    data = content.as_dict()
+    assert data["sections"]["assembly"] == f"{readme}#5-assembly"
+    assert data["wiring"]["xiao_c3"] == f"{raw}/wiring-xiao-c3.jpg"
+
+    # a guide that is a file links its headings in that file; no fields, no links
+    plain = parse_content(
+        {
+            "version": 1,
+            "devices": [
+                {
+                    **entry,
+                    "guide": "docs/humidifiers.md",
+                    "sections": {"disassembly": "2-x"},
+                    "wiring": "no",
+                }
+            ],
+        }
+    )
+    only = plain["levoit-oasismist-450s"]
+    assert only.sections == {
+        "disassembly": "https://github.com/tuct/levoit/blob/main/docs/humidifiers.md#2-x"
+    }
+    assert only.wiring == {}
