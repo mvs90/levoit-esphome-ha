@@ -8,7 +8,8 @@ the sidebar page's *Updates & config* tab, and *Add device* for new ones.
 The sidebar page's third tab has:
 
 * every device: model, ESP / config type, channel, installed → latest
-  component version, filter %, ESPHome version, status and the last build
+  component version, filter %, ESPHome version, status and the last build;
+  air purifiers and humidifiers in sections of their own when there are both
 * the latest releases on top, with **Update all** (one device after the other)
 * **Compile** and **Compile and upload** (*Update* when one is out), with the
   build's step and progress live per device (the compile counter, the upload
@@ -162,7 +163,7 @@ template.
 **Settings → Devices & services → Levoit ESPHome → Add device** makes a Device
 Builder config from a template of tuct/levoit
 ([`devices/templates.json`](https://github.com/tuct/levoit/blob/main/devices/templates.json)):
-pick the model and the ESP (original, Seeed XIAO ESP32-C3, ESP32-C3, Seeed XIAO ESP32-S3),
+pick the model (air purifiers and humidifiers apart) and the ESP (original, Seeed XIAO ESP32-C3, ESP32-C3, Seeed XIAO ESP32-S3),
 or **Other ESP** for a board or pins without a template: enter the ESPHome board
 name (e.g. `seeed_xiao_esp32s3`, `esp32dev`, `esp32-c6-devkitc-1`) and the RX / TX
 pins, and the config is made from the model's builder file with those.
