@@ -5010,7 +5010,7 @@ b.lv-debug { font-weight: 600; color: var(--secondary-text-color); }
 .chip-btn:hover { filter: brightness(0.95); }
 .power.small { width: 44px; height: 44px; }
 .power.small svg { width: 22px; height: 22px; }
-.dc-controls { display: flex; align-items: center; gap: 8px; margin-top: auto; }
+.dc-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: auto; }
 .dc-controls .segs { flex-wrap: nowrap; }
 .seg.sm { font-size: 13px; height: 32px; padding: 0 10px; min-width: 32px; }
 .mode-select { margin-left: auto; height: 36px; min-width: 100px; padding: 0 10px 0 14px; border-radius: 18px;
@@ -5592,7 +5592,7 @@ button.wz-step:focus-visible .wz-dot { box-shadow: 0 0 0 3px var(--primary-color
 .wz-grid.models .wz-opt { align-items: flex-start; }
 .wz-notes { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 4px;
   font-size: 12px; color: var(--secondary-text-color); }
-.wz-notes .chip { padding: 1px 8px; }
+.wz-notes .chip { padding: 1px 8px; white-space: normal; }
 .wz-summary { display: block; font-size: 13px; margin-top: 4px; line-height: 1.35; color: var(--primary-text-color); }
 .wz-opt-text > .hint { display: flex; flex-direction: column; }
 .wz-opt-text .hint .hint { margin-top: 4px; }
