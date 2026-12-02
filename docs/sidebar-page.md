@@ -65,6 +65,8 @@ Then:
 
 The night light stays a Home Assistant light entity; the page only calls it.
 
+<img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/humidifier-page.png?v=0.11.0" width="720" alt="The OasisMist 450S page: running in Manual at mist 3, with humidity, temperature and mist level, the 24 hour humidity history, and the settings for auto, mist, timer, night light, display, water and cleaning">
+
 
 ## Dashboard cards
 
@@ -145,6 +147,8 @@ to the mode that follows it first, as the entity does (Auto on the OasisMist
 450S, Humidity on the LV600S and Superior 6000S). The mist levels set the fan:
 in Manual they show the level, in the other modes they are dimmed, and picking
 one switches to Manual.
+
+<img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/cards-humidifier.png?v=0.11.0" width="720" alt="The humidifier card in its sizes: large with humidity, target, temperature, mist level, target slider, mist levels and mode; medium; small with the target; compact with the state only">
 
 ### List card
 

@@ -169,7 +169,7 @@ def card_sections(
         ]
     if purifiers or groups:
         pictures["cards-list"] = [
-            [card("list", 12, "auto", title="Air purifiers")],
+            [card("list", 12, "auto", title="Levoit")],
             [card("list", 6, "auto", title="Groups", items="groups")],
         ]
     return pictures
