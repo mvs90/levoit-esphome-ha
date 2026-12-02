@@ -871,7 +871,7 @@ const humView = (hass, h, entityId) => {
   const reached = isOn(hass, h?.target_reached);
   const alert = isOn(hass, h?.tank_removed)
     ? "Tank out"
-    : isOn(hass, h?.tank_empty)
+    : isOn(hass, h?.tank_empty) || a.out_of_water === true // it has switched itself off
       ? "Tank empty"
       : isOn(hass, h?.cleaning_due)
         ? "Cleaning due"

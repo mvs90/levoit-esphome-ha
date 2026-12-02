@@ -53,6 +53,12 @@ Auto from Manual. A humidifier that is off only gets the new target, so
 moving the slider does not start it; the Classic 300S's component refuses a
 target while off, and the number goes back.
 
+The OasisMist 450S reports an empty tank for about 9 seconds, then switches
+itself off and stops reporting it. The humidifier entity keeps it in its
+`out_of_water` attribute, also over a restart of Home Assistant, until the tank
+is taken out or the unit mists again. The sidebar page and the cards show
+*Tank empty* from it.
+
 The entities are found by their names, as on the device page: the names in
 the device's config when the integration has read one, else the names the
 [tuct/levoit](https://github.com/tuct/levoit) configs use.

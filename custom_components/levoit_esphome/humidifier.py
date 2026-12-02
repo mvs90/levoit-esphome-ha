@@ -11,6 +11,10 @@ A new target switches a running unit to the mode that follows it first, as the
 app does: Auto on the OasisMist 450S, Humidity on the Superior 6000S and the
 LV600S. The Classic 300S follows the target in Auto and in Sleep: it stays in
 either, and goes to Auto from Manual.
+
+The OasisMist 450S reports an empty tank for about 9 seconds, switches itself
+off and then no longer reports it. The entity remembers it in its
+`out_of_water` attribute, so the page and the cards can say why it is off.
 """
 
 from __future__ import annotations
@@ -53,6 +57,7 @@ from homeassistant.core import Event, EventStateChangedData, State, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN, HUMIDIFIER_MODELS
 from .controls import match_controls
@@ -78,12 +83,18 @@ TARGET_MODES: dict[str, tuple[str, ...]] = {
     "LV600S": ("Humidity",),
 }
 
+# Models that stop reporting the empty tank once they have switched themselves off
+REMEMBER_EMPTY_MODELS = frozenset({"OASISMIST450S"})
+ATTR_OUT_OF_WATER = "out_of_water"
+
 # controls.py keys
 FAN_KEYS = ("fan.fan", "fan.humidifier")
 TARGET_KEY = "number.humidity_target"
 HUMIDITY_KEY = "sensor.humidity"
 HUMIDIFYING_KEY = "binary_sensor.humidifying"
 DRYING_KEY = "binary_sensor.dry_active"
+TANK_EMPTY_KEY = "binary_sensor.water_tank_empty"
+TANK_REMOVED_KEY = "binary_sensor.tank_removed"
 
 # How long a new target waits for the mode switch to show before it is sent
 MODE_TIMEOUT = 5.0
@@ -114,7 +125,7 @@ def _float(state: State | None) -> float | None:
         return None
 
 
-class LevoitHumidifier(LevoitEsphomeEntity, HumidifierEntity):
+class LevoitHumidifier(LevoitEsphomeEntity, HumidifierEntity, RestoreEntity):
     """A humidifier's fan, target, humidity and activity as one entity."""
 
     _attr_name = None  # the device's name: the humidifier is the device
@@ -126,6 +137,7 @@ class LevoitHumidifier(LevoitEsphomeEntity, HumidifierEntity):
         super().__init__(coordinator, name, "humidifier")
         self._controls: dict[str, str] = {}
         self._unsub_states: Any = None
+        self._out_of_water = False
 
     async def async_added_to_hass(self) -> None:
         """Find the ESPHome entities and follow their states."""
@@ -134,7 +146,10 @@ class LevoitHumidifier(LevoitEsphomeEntity, HumidifierEntity):
             self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._registry_updated)
         )
         self.async_on_remove(self._unsubscribe)
+        if (last := await self.async_get_last_state()) is not None:
+            self._out_of_water = last.attributes.get(ATTR_OUT_OF_WATER) is True
         self._update_controls()
+        self._update_water()
 
     @callback
     def _unsubscribe(self) -> None:
@@ -155,7 +170,15 @@ class LevoitHumidifier(LevoitEsphomeEntity, HumidifierEntity):
             return False
         self._controls = controls
         self._unsubscribe()
-        keys = (*FAN_KEYS, TARGET_KEY, HUMIDITY_KEY, HUMIDIFYING_KEY, DRYING_KEY)
+        keys = (
+            *FAN_KEYS,
+            TARGET_KEY,
+            HUMIDITY_KEY,
+            HUMIDIFYING_KEY,
+            DRYING_KEY,
+            TANK_EMPTY_KEY,
+            TANK_REMOVED_KEY,
+        )
         if ids := [controls[key] for key in keys if key in controls]:
             self._unsub_states = async_track_state_change_event(self.hass, ids, self._state_changed)
         return True
@@ -173,15 +196,30 @@ class LevoitHumidifier(LevoitEsphomeEntity, HumidifierEntity):
             entry = er.async_get(self.hass).async_get(entity_id)
             ours = entry is not None and entry.device_id == device.esphome_device_id
         if ours and self._update_controls():
+            self._update_water()
             self.async_write_ha_state()
 
     @callback
     def _state_changed(self, event: Event[EventStateChangedData]) -> None:
+        self._update_water()
         self.async_write_ha_state()
 
     @callback
+    def _update_water(self) -> None:
+        """Remember an empty tank until the tank is taken out or the unit mists again.
+
+        The sensor going off says nothing: it also does when the unit has
+        switched itself off.
+        """
+        if self._is_on(TANK_REMOVED_KEY) or self._is_on(HUMIDIFYING_KEY):
+            self._out_of_water = False
+        elif self._is_on(TANK_EMPTY_KEY):
+            self._out_of_water = True
+
+    @callback
     def _handle_coordinator_update(self) -> None:
-        self._update_controls()
+        if self._update_controls():
+            self._update_water()
         super()._handle_coordinator_update()
 
     # ---- the ESPHome entities ----
@@ -193,6 +231,10 @@ class LevoitHumidifier(LevoitEsphomeEntity, HumidifierEntity):
     def _state(self, key: str) -> State | None:
         entity_id = self._fan_id if key == "fan" else self._controls.get(key)
         return self.hass.states.get(entity_id) if entity_id else None
+
+    def _is_on(self, key: str) -> bool:
+        state = self._state(key)
+        return state is not None and state.state == STATE_ON
 
     # ---- state ----
 
@@ -263,6 +305,14 @@ class LevoitHumidifier(LevoitEsphomeEntity, HumidifierEntity):
         if humidifying.state == STATE_ON:
             return HumidifierAction.HUMIDIFYING
         return HumidifierAction.IDLE
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Whether the tank ran empty, on the models that stop reporting it."""
+        device = self.device
+        if device is None or device.model not in REMEMBER_EMPTY_MODELS:
+            return None
+        return {ATTR_OUT_OF_WATER: self._out_of_water}
 
     # ---- control ----
 
