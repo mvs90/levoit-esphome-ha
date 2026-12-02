@@ -907,6 +907,42 @@ async def test_cards_for_any_user(
 
 
 @pytest.mark.usefixtures("patch_sources")
+async def test_humidifier_is_not_a_purifier(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    """A Superior 6000S names its fan "Fan" too; it is neither on the cards nor in a group."""
+    _purifiers(hass)
+    superior_mac = "de:ad:be:ef:00:06"
+    add_esphome_device(
+        hass,
+        "superior",
+        superior_mac,
+        "Superior",
+        "1.7.0+10361cc esphome",
+        model="SUPERIOR6000S",
+    )
+    _add_entities(
+        hass, superior_mac, {"fan.superior": "Fan", "sensor.superior_humidity": "Humidity"}
+    )
+    hass.states.async_set("fan.superior", "on", {"preset_mode": "Manual", "preset_modes": PRESETS})
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+
+    msg = await _call(client, {"type": "levoit_esphome/cards"})
+    assert [p["entity_id"] for p in msg["result"]["purifiers"]] == ["fan.bedroom", "fan.living"]
+    msg = await _call(client, {"type": "levoit_esphome/groups/list"})
+    assert "fan.superior" not in [p["entity_id"] for p in msg["result"]["purifiers"]]
+    msg = await _call(
+        client,
+        {
+            "type": "levoit_esphome/groups/save",
+            "group": {"name": "Living room", "members": ["fan.living", "fan.superior"]},
+        },
+    )
+    assert msg["error"]["code"] == "members"
+
+
+@pytest.mark.usefixtures("patch_sources")
 async def test_off_turns_off_paused_and_skips_off_and_offline(
     hass: HomeAssistant, hass_ws_client: WebSocketGenerator
 ) -> None:

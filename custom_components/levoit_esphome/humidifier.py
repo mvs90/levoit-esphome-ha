@@ -53,7 +53,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
 
-from .const import DOMAIN
+from .const import DOMAIN, HUMIDIFIER_MODELS
 from .controls import match_controls
 from .entity import LevoitEsphomeEntity, async_add_per_device
 
@@ -97,7 +97,7 @@ async def async_setup_entry(
             entry.runtime_data,
             async_add_entities,
             lambda coordinator, name: [LevoitHumidifier(coordinator, name)],
-            include=lambda device: device.model in TARGET_MODES,
+            include=lambda device: device.model in HUMIDIFIER_MODELS,
         )
     )
 

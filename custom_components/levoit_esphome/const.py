@@ -31,6 +31,10 @@ KNOWN_MODELS = frozenset(
     }
 )
 
+# The humidifiers among them: a humidifier entity each, never a purifier (the
+# Superior 6000S's fan is named "Fan", like a purifier's).
+HUMIDIFIER_MODELS = frozenset({"LV600S", "OASISMIST450S", "SUPERIOR6000S"})
+
 GITHUB_REPO = "tuct/levoit"
 GITHUB_API = f"https://api.github.com/repos/{GITHUB_REPO}"
 GITHUB_RAW = f"https://raw.githubusercontent.com/{GITHUB_REPO}"

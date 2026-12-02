@@ -58,7 +58,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 from homeassistant.util.percentage import ranged_value_to_percentage
 
-from .const import DOMAIN
+from .const import DOMAIN, HUMIDIFIER_MODELS
 from .controls import match_controls
 from .groups_logic import (
     AQI,
@@ -343,12 +343,12 @@ class GroupManager:
 
     @callback
     def levoit_fans(self) -> dict[str, LevoitFan]:
-        """Fan entity id -> purifier, for every Levoit device with a fan."""
+        """Fan entity id -> purifier, for every Levoit purifier with a fan."""
         data = self.coordinator.data
         dev_reg = dr.async_get(self.hass)
         fans: dict[str, LevoitFan] = {}
         for device in data.devices.values() if data else ():
-            if "philips" in device.components:
+            if "philips" in device.components or device.model in HUMIDIFIER_MODELS:
                 continue
             controls = match_controls(
                 self.hass, device.esphome_device_id, device.model, device.control_names
