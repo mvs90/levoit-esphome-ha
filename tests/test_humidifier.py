@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_mock_service
+from pytest_homeassistant_custom_component.typing import WebSocketGenerator
 
 from custom_components.levoit_esphome import humidifier
 from custom_components.levoit_esphome.const import DOMAIN
@@ -132,6 +133,33 @@ async def test_oasismist_state(hass: HomeAssistant) -> None:
     _fan(hass, ids["fan.humidifier"], "unavailable", "Manual", [])
     await hass.async_block_till_done()
     assert hass.states.get(entity_id).state == "unavailable"
+
+
+@pytest.mark.usefixtures("patch_sources")
+async def test_humidifier_on_the_cards(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_read_only_access_token: str,
+) -> None:
+    """levoit_esphome/cards lists the humidifier with its entities, not as a purifier."""
+    ids = await _oasismist(hass)
+    client = await hass_ws_client(hass, hass_read_only_access_token)
+    await client.send_json_auto_id({"type": "levoit_esphome/cards"})
+    msg = await client.receive_json()
+    assert msg["success"], msg
+    assert msg["result"]["purifiers"] == []
+    (card,) = msg["result"]["humidifiers"]
+    assert card["entity_id"] == _humidifier_id(hass)
+    assert card["model"] == "OASISMIST450S"
+    assert card["title"] == "Bedroom"
+    assert "photo_url" in card  # none in the test content
+    assert card["fan"] == ids["fan.humidifier"]
+    assert card["target"] == ids["number.target_humidity"]
+    assert card["humidity"] == ids["sensor.humidity"]
+    assert card["target_reached"] == ids["binary_sensor.target_reached"]
+    # entities the device does not have
+    assert card["tank_empty"] is None
+    assert card["cleaning_due"] is None
 
 
 @pytest.mark.usefixtures("patch_sources")

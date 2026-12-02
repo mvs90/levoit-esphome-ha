@@ -1,11 +1,12 @@
 // Levoit ESPHome dashboard cards. Loaded on every Home Assistant page by the
 // integration (no resource to add): custom:levoit-purifier-card,
-// custom:levoit-group-card and custom:levoit-list-card.
+// custom:levoit-group-card, custom:levoit-humidifier-card and
+// custom:levoit-list-card.
 //
-// The cards read entity states and call fan services only. Which entities
-// belong to a purifier (PM2.5, AQI, CADR, filter, its group) and to a group
-// (its fan and sensors, its members) comes once from levoit_esphome/cards,
-// which any user may call.
+// The cards read entity states and call fan and humidifier services only.
+// Which entities belong to a purifier (PM2.5, AQI, CADR, filter, its group),
+// a group (its fan and sensors, its members) and a humidifier (its fan, target,
+// mist and tank) comes once from levoit_esphome/cards, which any user may call.
 
 const DOC_URL = "https://github.com/tuct/levoit-esphome-ha/blob/main/docs/sidebar-page.md#dashboard-cards";
 
@@ -19,9 +20,18 @@ const ICONS = {
   filter:
     "M14,12V19.88C14.04,20.18 13.94,20.5 13.71,20.71C13.32,21.1 12.69,21.1 12.3,20.71L10.29,18.7C10.06,18.47 9.96,18.16 10,17.87V12H9.97L4.21,4.62C3.87,4.19 3.95,3.56 4.38,3.22C4.57,3.08 4.78,3 5,3H19C19.22,3 19.43,3.08 19.62,3.22C20.05,3.56 20.13,4.19 19.79,4.62L14.03,12H14Z",
   chevron: "M7.41,8.58L12,13.17L16.59,8.58L18,10L12,16L6,10L7.41,8.58Z",
+  // a humidifier: its body with a drop and a slot cut out (evenodd)
+  humidifier:
+    "M7,3H17A3,3 0 0,1 20,6V18A3,3 0 0,1 17,21H7A3,3 0 0,1 4,18V6A3,3 0 0,1 7,3M12,6C10.5,8 9,9.8 9,11.5A3,3 0 0,0 15,11.5C15,9.8 13.5,8 12,6M8,16V18H16V16H8Z",
+  drop: "M12,20A6,6 0 0,1 6,14C6,10 12,3.25 12,3.25C12,3.25 18,10 18,14A6,6 0 0,1 12,20Z",
+  minus: "M19,13H5V11H19V13Z",
+  plus: "M19,13H13V19H11V13H5V11H11V5H13V11H19V13Z",
 };
+const EVENODD = new Set(["humidifier"]);
 const icon = (name, cls = "") =>
-  `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[name]}"></path></svg>`;
+  `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[name]}"${
+    EVENODD.has(name) ? ' fill-rule="evenodd"' : ""
+  }></path></svg>`;
 
 // a purifier's product photo (tuct/levoit), over its icon
 const photoImg = (url) => (url ? `<img src="${esc(url)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : "");
@@ -48,15 +58,29 @@ const levelOf = (v) => {
 // levoit_esphome/cards: which entities make up each purifier and group. One
 // request for all cards on a page, again after a minute.
 let snapshot = null;
+// the last answer, for the card editors' pickers (they get no hass)
+let lastSnapshot = null;
 const loadSnapshot = (hass, force = false) => {
   if (!force && snapshot && snapshot.connection === hass.connection && Date.now() - snapshot.at < 60e3)
     return snapshot.promise;
   const promise = hass.callWS({ type: "levoit_esphome/cards" });
   snapshot = { connection: hass.connection, at: Date.now(), promise };
-  promise.catch(() => {
-    if (snapshot?.promise === promise) snapshot = null;
-  });
+  promise.then(
+    (data) => {
+      lastSnapshot = data;
+    },
+    () => {
+      if (snapshot?.promise === promise) snapshot = null;
+    },
+  );
   return promise;
+};
+
+// An entity picker for one kind of device: once the cards have loaded, only
+// those entities; before that, every entity of the domain and integration.
+const pickerFor = (kind, domain, integration) => {
+  const ids = lastSnapshot?.[kind]?.map((d) => d.entity_id);
+  return ids?.length ? { entity: { include_entities: ids } } : { entity: { domain, integration } };
 };
 
 // A purifier's fan as the cards show it. Turbo is a speed, also where the
@@ -230,7 +254,7 @@ class LevoitPurifierCard extends LevoitCardBase {
   static getConfigForm() {
     return {
       schema: [
-        { name: "entity", required: true, selector: { entity: { domain: "fan", integration: "esphome" } } },
+        { name: "entity", required: true, selector: pickerFor("purifiers", "fan", "esphome") },
         { name: "name", selector: { text: {} } },
         {
           name: "show",
@@ -269,9 +293,13 @@ class LevoitPurifierCard extends LevoitCardBase {
   }
 
   static getStubConfig(hass) {
-    const fans = Object.keys(hass?.states || {}).filter(
-      (id) => id.startsWith("fan.") && hass.entities?.[id]?.platform === "esphome",
-    );
+    // a purifier the cards know, else an ESPHome fan that is no humidifier's
+    const humidifierFans = new Set((lastSnapshot?.humidifiers || []).map((h) => h.fan));
+    const fans = lastSnapshot?.purifiers?.length
+      ? lastSnapshot.purifiers.map((p) => p.entity_id)
+      : Object.keys(hass?.states || {}).filter(
+          (id) => id.startsWith("fan.") && hass.entities?.[id]?.platform === "esphome" && !humidifierFans.has(id),
+        );
     // the lists written out: the editor shows a missing key as nothing ticked
     return { entity: fans[0] || "", show: [...PURIFIER_SHOW], controls: [...PURIFIER_CONTROLS] };
   }
@@ -804,6 +832,344 @@ const GROUP_STYLE = `
 .seg.modes button { padding: 0 14px; }
 `;
 
+// --- the humidifier card ------------------------------------------------------------
+
+const HUMIDIFIER_SHOW = ["humidity", "temperature", "mist", "water"];
+const HUMIDIFIER_CONTROLS = ["target", "mode", "mist"];
+const isOn = (hass, id) => Boolean(id) && hass.states[id]?.state === "on";
+
+// A humidifier as the cards show it: its humidifier entity (power, mode,
+// target, humidity) and its fan (the mist level). The target's mode runs to
+// the target: Auto on the OasisMist 450S, Humidity on the LV600S and Superior.
+const humView = (hass, h, entityId) => {
+  const st = hass.states[entityId];
+  const a = st?.attributes || {};
+  const offline = !usable(st);
+  const on = st?.state === "on";
+  const modes = a.available_modes || [];
+  const mode = a.mode || "";
+  const targetMode = h?.model === "OASISMIST450S" ? "Auto" : "Humidity";
+  const fan = h?.fan ? hass.states[h.fan] : null;
+  const fa = fan?.attributes || {};
+  const step = Number(fa.percentage_step) || 100 / 9;
+  const count = fan ? Math.max(1, Math.round(100 / step)) : 0;
+  const level = on && fan?.state === "on" ? Math.round((Number(fa.percentage) || 0) / step) || null : null;
+  const targetSt = h?.target ? hass.states[h.target] : null;
+  const target = Number.isFinite(Number(a.humidity)) && a.humidity != null ? Number(a.humidity) : numberOf(targetSt);
+  const current =
+    Number.isFinite(Number(a.current_humidity)) && a.current_humidity != null
+      ? Number(a.current_humidity)
+      : numberOf(h?.humidity ? hass.states[h.humidity] : null);
+  const min = Number(a.min_humidity) || Number(targetSt?.attributes?.min) || 30;
+  const max = Number(a.max_humidity) || Number(targetSt?.attributes?.max) || 80;
+  const tstep = Number(targetSt?.attributes?.step) || 1;
+  const manual = on && (!mode || mode === "Manual");
+  const toTarget = on && mode === targetMode;
+  const reached = isOn(hass, h?.target_reached);
+  const alert = isOn(hass, h?.tank_removed)
+    ? "Tank out"
+    : isOn(hass, h?.tank_empty)
+      ? "Tank empty"
+      : isOn(hass, h?.cleaning_due)
+        ? "Cleaning due"
+        : "";
+  const state = offline
+    ? "Unavailable"
+    : !on
+      ? "Off"
+      : [
+          mode || "On",
+          manual && level ? `Mist ${level}` : null,
+          toTarget && target != null ? `to ${whole(target)} %` : null,
+          reached ? "target reached" : a.action === "drying" ? "drying" : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+  return { offline, on, modes, mode, targetMode, count, level, target, current, min, max, tstep, manual, alert, state };
+};
+
+class LevoitHumidifierCard extends LevoitCardBase {
+  static getConfigForm() {
+    return {
+      schema: [
+        { name: "entity", required: true, selector: pickerFor("humidifiers", "humidifier", "levoit_esphome") },
+        { name: "name", selector: { text: {} } },
+        {
+          name: "show",
+          selector: {
+            select: {
+              multiple: true,
+              mode: "list",
+              options: [
+                { value: "humidity", label: "Humidity" },
+                { value: "temperature", label: "Temperature" },
+                { value: "mist", label: "Mist now" },
+                { value: "water", label: "Tank and cleaning" },
+              ],
+            },
+          },
+        },
+        {
+          name: "controls",
+          selector: {
+            select: {
+              multiple: true,
+              mode: "list",
+              options: [
+                { value: "target", label: "Target humidity" },
+                { value: "mode", label: "Mode" },
+                { value: "mist", label: "Mist level" },
+              ],
+            },
+          },
+        },
+      ],
+      computeLabel: (s) => ({ entity: "Humidifier", name: "Name", show: "Show", controls: "Controls" })[s.name],
+      computeHelper: (s) =>
+        s.name === "entity" ? "The humidifier entity of a Levoit humidifier with the tuct/levoit component" : undefined,
+    };
+  }
+
+  static getStubConfig(hass) {
+    const ids = lastSnapshot?.humidifiers?.length
+      ? lastSnapshot.humidifiers.map((h) => h.entity_id)
+      : Object.keys(hass?.states || {}).filter(
+          (id) => id.startsWith("humidifier.") && hass.entities?.[id]?.platform === "levoit_esphome",
+        );
+    return { entity: ids[0] || "", show: [...HUMIDIFIER_SHOW], controls: [...HUMIDIFIER_CONTROLS] };
+  }
+
+  getCardSize() {
+    const { rows } = this._size(4);
+    return rows <= 1 ? 1 : rows <= 3 ? 2 : 5;
+  }
+
+  getGridOptions() {
+    return { columns: 12, rows: 4, min_columns: 3, min_rows: 1 };
+  }
+
+  get _humidifier() {
+    return (this._snap?.humidifiers || []).find((h) => h.entity_id === this._config?.entity) || null;
+  }
+
+  _watched() {
+    const h = this._humidifier;
+    return [
+      this._config?.entity,
+      h?.fan,
+      h?.target,
+      h?.temperature,
+      h?.mist_level,
+      h?.target_reached,
+      h?.tank_empty,
+      h?.tank_removed,
+      h?.cleaning_due,
+    ].filter(Boolean);
+  }
+
+  _view() {
+    return humView(this._hass, this._humidifier, this._config.entity);
+  }
+
+  _setTarget(value) {
+    const v = this._view();
+    const humidity = Math.max(v.min, Math.min(v.max, Math.round(Number(value))));
+    // the humidifier entity switches a running unit to the target's mode first
+    this._call("humidifier", "set_humidity", { entity_id: this._config.entity, humidity });
+  }
+
+  _onClick(ev) {
+    const el = ev.target.closest("[data-act]");
+    if (!el || el.disabled) return;
+    const entity = this._config.entity;
+    const v = this._view();
+    const act = el.dataset.act;
+    if (act === "more") this._moreInfo(entity);
+    else if (act === "power") this._call("humidifier", v.on ? "turn_off" : "turn_on", { entity_id: entity });
+    else if (act === "mode") this._call("humidifier", "set_mode", { entity_id: entity, mode: el.dataset.value });
+    else if (act === "mist" && this._humidifier?.fan)
+      // the lowest percentage of that level, as for a purifier's speed
+      this._call("fan", "set_percentage", {
+        entity_id: this._humidifier.fan,
+        percentage: Math.floor((Number(el.dataset.value) * 100) / v.count),
+      });
+    else if (act === "down" || act === "up") {
+      // to the next multiple of 5 (or of the target's step, if larger)
+      const s = Math.max(5, v.tstep);
+      const t = v.target ?? v.min;
+      this._setTarget(act === "up" ? Math.floor(t / s) * s + s : Math.ceil(t / s) * s - s);
+    }
+  }
+
+  _onChange(ev) {
+    const el = ev.target.closest("[data-act]");
+    if (!el) return;
+    el.blur();
+    if (el.dataset.act === "target") this._setTarget(el.value);
+    else if (el.dataset.act === "mode" && el.value)
+      this._call("humidifier", "set_mode", { entity_id: this._config.entity, mode: el.value });
+  }
+
+  _render() {
+    if (!this._config) return;
+    const hass = this._hass;
+    const entity = this._config.entity;
+    const st = hass?.states?.[entity];
+    let body;
+    if (!hass) body = "";
+    else if (!entity || !st) body = `<div class="msg">${esc(entity ? `${entity} not found` : "Pick a humidifier")}</div>`;
+    else body = this._body(st);
+    this.shadowRoot.innerHTML = `<style>${BASE_STYLE}${CARD_STYLE}${HUMIDIFIER_STYLE}</style><ha-card>${body}</ha-card>`;
+    // the slider's number follows it while it is dragged
+    const range = this.shadowRoot.querySelector("input[data-act='target']");
+    const out = this.shadowRoot.querySelector(".tval");
+    if (range && out) range.addEventListener("input", () => (out.textContent = `${range.value} %`));
+  }
+
+  _body(st) {
+    const c = this._config;
+    const h = this._humidifier;
+    const hass = this._hass;
+    const show = new Set(c.show || HUMIDIFIER_SHOW);
+    const controls = new Set(c.controls || HUMIDIFIER_CONTROLS);
+    const v = humView(hass, h, c.entity);
+    const name = c.name || h?.title || st.attributes.friendly_name || c.entity;
+    const current = show.has("humidity") ? v.current : null;
+    const temp = show.has("temperature") && h?.temperature ? hass.states[h.temperature] : null;
+    const tempText = usable(temp) ? `${whole(numberOf(temp))} ${temp.attributes.unit_of_measurement || "°C"}` : null;
+    const mistNow = show.has("mist") && h?.mist_level ? numberOf(hass.states[h.mist_level]) : null;
+    const alert = show.has("water") ? v.alert : "";
+    const dis = v.offline ? "disabled" : "";
+    const { rows, columns } = this._size(4);
+    const layout = rows <= 1 ? "compact" : rows <= 3 ? "small" : columns >= 9 ? "large" : "medium";
+
+    const iconBtn = (cls, act, label) =>
+      `<button class="icn ${cls}${h?.photo_url ? " photo" : ""}${v.offline ? " offline" : v.on ? " on" : ""}" data-act="${act}" aria-label="${esc(label)}" ${
+        act === "power" ? dis : ""
+      }>${icon("humidifier")}${photoImg(h?.photo_url)}</button>`;
+    const power = `<button class="pwr${v.on ? " on" : ""}" data-act="power" aria-pressed="${v.on}" aria-label="Power" ${dis}>${icon(
+      "power",
+    )}</button>`;
+    const offlinePill = v.offline ? `<span class="off-pill"><span class="dot"></span>Offline</span>` : "";
+    const alertPill = alert ? `<span class="warn-pill">${icon("drop")}${esc(alert)}</span>` : "";
+    const hasTarget = controls.has("target") && v.target != null;
+    const slider = () =>
+      hasTarget
+        ? `<div class="target"><span class="muted">Target</span><input type="range" data-act="target" min="${v.min}" max="${
+            v.max
+          }" step="${v.tstep}" value="${whole(v.target)}" aria-label="Target humidity" ${dis}><b class="tval">${whole(v.target)} %</b></div>`
+        : "";
+    const stepper = () =>
+      hasTarget
+        ? `<div class="stepper"><button class="icn xs" data-act="down" aria-label="Lower target" ${dis}>${icon(
+            "minus",
+          )}</button><span><b>${whole(v.target)} %</b><span class="muted"> target</span></span><button class="icn xs" data-act="up" aria-label="Raise target" ${dis}>${icon(
+            "plus",
+          )}</button></div>`
+        : "";
+    // the mist levels look pressed in Manual only; in the other modes they show the level, dimmed
+    const mistSeg = () =>
+      controls.has("mist") && v.count
+        ? `<div class="seg mist${v.manual ? "" : " dim"}" role="group" aria-label="Mist level">${Array.from(
+            { length: v.count },
+            (_, i) => i + 1,
+          )
+            .map((n) => {
+              const cur = v.on && n === v.level;
+              return `<button class="${cur ? "on" : ""}" aria-pressed="${cur}" aria-label="Mist ${n}" data-act="mist" data-value="${n}" ${dis}>${n}</button>`;
+            })
+            .join("")}</div>`
+        : "";
+    const modeSeg = () =>
+      controls.has("mode") && v.modes.length
+        ? `<div class="seg" role="group" aria-label="Mode">${v.modes
+            .map((m) => {
+              const cur = v.on && m === v.mode;
+              return `<button class="${cur ? "on" : ""}" aria-pressed="${cur}" data-act="mode" data-value="${esc(m)}" ${dis}>${esc(
+                m,
+              )}</button>`;
+            })
+            .join("")}</div>`
+        : "";
+    const modeSelect = () =>
+      controls.has("mode") && v.modes.length
+        ? `<span class="sel"><select data-act="mode" aria-label="Mode" ${dis}>${[...(v.on ? [] : [""]), ...v.modes]
+            .map((m) => `<option value="${esc(m)}"${m === (v.on ? v.mode : "") ? " selected" : ""}>${esc(m || "Off")}</option>`)
+            .join("")}</select>${icon("chevron")}</span>`
+        : "";
+
+    if (layout === "compact") {
+      const narrow = columns <= 3;
+      const parts = narrow
+        ? [current != null ? `${whole(current)} %` : null, alert || (v.on ? v.mode : v.state)]
+        : [alert || v.state, current != null ? `${whole(current)} %` : null];
+      return `<div class="compact${narrow ? " narrow" : ""}" data-act="more" role="button" tabindex="0" aria-label="${esc(name)}">
+        ${iconBtn(narrow ? "xs" : "sm", "power", `Power ${name}`)}
+        <div class="who"><div class="trunc nm">${esc(name)}</div><div class="trunc muted st${
+          v.offline || alert ? " bad-text" : ""
+        }">${esc(v.offline ? "Offline" : parts.filter(Boolean).join(" · "))}</div></div>
+      </div>`;
+    }
+    if (layout === "small")
+      return `<div class="small">
+        <div class="head">${iconBtn("", "power", `Power ${name}`)}
+          <div class="who" data-act="more"><div class="trunc nm">${esc(name)}</div><div class="trunc muted st">${esc(
+            [v.state, current != null ? `${whole(current)} %` : null].filter(Boolean).join(" · "),
+          )}</div></div>${offlinePill || alertPill}</div>
+        ${hasTarget ? stepper() : mistSeg()}
+      </div>`;
+    const facts = [
+      tempText ? `<span>Temperature <b>${esc(tempText)}</b></span>` : "",
+      mistNow != null ? `<span>Mist now <b>${whole(mistNow)}</b></span>` : "",
+      alertPill,
+    ].join("");
+    if (layout === "medium")
+      return `<div class="medium">
+        <div class="head">${iconBtn("", "more", `Open ${name}`)}
+          <div class="who"><div class="trunc nm">${esc(name)}</div><div class="trunc muted st">${esc(v.state)}</div></div>
+          ${offlinePill || power}</div>
+        ${
+          current != null
+            ? `<div class="big"><b>${whole(current)}</b><span class="muted">% humidity</span>${
+                v.target != null ? `<span class="lvl muted">target ${whole(v.target)} %</span>` : ""
+              }</div>`
+            : ""
+        }
+        ${facts.trim() ? `<div class="facts">${facts}</div>` : ""}
+        <div class="ctl">${slider()}${modeSeg()}</div>
+      </div>`;
+    // large
+    const stats = [
+      current != null ? `<div class="stat"><b>${whole(current)} %</b><span>Humidity</span></div>` : "",
+      v.target != null ? `<div class="stat"><b>${whole(v.target)} %</b><span>Target</span></div>` : "",
+      tempText ? `<div class="stat"><b>${esc(tempText)}</b><span>Temperature</span></div>` : "",
+      mistNow != null ? `<div class="stat"><b>${whole(mistNow)}</b><span>Mist now</span></div>` : "",
+    ].filter(Boolean);
+    const status = [esc(v.state), alertPill].filter(Boolean).join(`<span aria-hidden="true">·</span>`);
+    return `<div class="large">
+      <div class="head">${iconBtn("", "more", `Open ${name}`)}
+        <div class="who"><div class="trunc nm lg">${esc(name)}</div><div class="status muted">${status}</div></div>
+        ${offlinePill || power}</div>
+      ${stats.length ? `<div class="stats" style="--n:${stats.length}">${stats.join("")}</div>` : ""}
+      ${slider()}
+      <div class="ctl row">${mistSeg()}${modeSelect()}</div>
+    </div>`;
+  }
+}
+
+const HUMIDIFIER_STYLE = `
+.warn-pill { display: inline-flex; align-items: center; gap: 4px; height: 18px; padding: 0 8px; border-radius: 9px; font-size: 11px;
+  font-weight: 500; flex: none; background: color-mix(in srgb, var(--warning-color, #ffa600) 16%, transparent);
+  color: var(--warning-color, #ffa600); }
+.warn-pill .i { width: 11px; height: 11px; }
+.seg.mist button { min-width: 0; padding: 0 2px; }
+.target { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.target input { flex: 1; min-width: 0; accent-color: var(--primary-color); }
+.target b { font-weight: 500; min-width: 42px; text-align: right; }
+.stepper { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; font-size: 13px; }
+.stepper b { font-size: 16px; font-weight: 500; }
+`;
+
 // --- the list card -----------------------------------------------------------------
 
 const LIST_CONTROLS = ["mode", "speed", "power"];
@@ -819,9 +1185,11 @@ class LevoitListCard extends LevoitCardBase {
             select: {
               mode: "dropdown",
               options: [
-                { value: "all", label: "Groups and purifiers" },
+                { value: "all", label: "Groups, purifiers and humidifiers" },
+                { value: "purifiers", label: "Groups and purifiers" },
                 { value: "groups", label: "Groups" },
                 { value: "devices", label: "Purifiers" },
+                { value: "humidifiers", label: "Humidifiers" },
               ],
             },
           },
@@ -845,12 +1213,14 @@ class LevoitListCard extends LevoitCardBase {
       computeLabel: (s) =>
         ({ title: "Title", items: "Show", nest_members: "Purifiers under their group", controls: "Controls" })[s.name],
       computeHelper: (s) =>
-        s.name === "items" ? "In YAML also a list of group ids and fan entity ids, in that order" : undefined,
+        s.name === "items"
+          ? "In YAML also a list of group ids, purifier fans and humidifier entities, in that order"
+          : undefined,
     };
   }
 
   static getStubConfig() {
-    return { title: "Air purifiers", items: "all", controls: [...LIST_CONTROLS] };
+    return { title: "Levoit", items: "all", controls: [...LIST_CONTROLS] };
   }
 
   getCardSize() {
@@ -861,7 +1231,8 @@ class LevoitListCard extends LevoitCardBase {
     return { columns: 12, rows: "auto", min_columns: 6, min_rows: 2 };
   }
 
-  // groups (with their members under them) and purifiers, each once
+  // groups (with their members under them) and purifiers, each once, then the
+  // humidifiers (their own section)
   _rows() {
     const snap = this._snap;
     if (!snap) return [];
@@ -869,8 +1240,10 @@ class LevoitListCard extends LevoitCardBase {
     const items = c.items || "all";
     const nest = c.nest_members !== false;
     const purifiers = snap.purifiers || [];
+    const humidifiers = snap.humidifiers || [];
     const groups = (snap.groups || []).filter((g) => g.entities?.fan);
     const rows = [];
+    const humRows = [];
     const seen = new Set();
     const addPurifier = (p, sub) => {
       if (!p || seen.has(p.entity_id)) return;
@@ -883,28 +1256,67 @@ class LevoitListCard extends LevoitCardBase {
       rows.push({ g });
       if (nest) for (const m of g.members || []) addPurifier(purifiers.find((p) => p.entity_id === m), true);
     };
+    const addHumidifier = (h) => {
+      if (!h || seen.has(h.entity_id)) return;
+      seen.add(h.entity_id);
+      humRows.push({ h });
+    };
     if (Array.isArray(items))
       for (const id of items) {
         const g = groups.find((x) => x.id === id || x.entities.fan === id);
         if (g) addGroup(g);
+        else if (id.startsWith("humidifier.")) addHumidifier(humidifiers.find((h) => h.entity_id === id));
         else addPurifier(purifiers.find((p) => p.entity_id === id), false);
       }
     else {
-      if (items !== "devices") groups.forEach(addGroup);
-      if (items !== "groups") for (const p of purifiers) addPurifier(p, false);
+      if (items === "all" || items === "purifiers" || items === "groups") groups.forEach(addGroup);
+      if (items === "all" || items === "purifiers" || items === "devices") for (const p of purifiers) addPurifier(p, false);
+      if (items === "all" || items === "humidifiers") humidifiers.forEach(addHumidifier);
     }
-    return rows;
+    return [...rows, ...humRows];
   }
 
   _watched() {
-    return this._rows().flatMap((r) =>
-      r.g ? [r.g.entities.fan, r.g.entities.air_quality, r.g.entities.pm25] : [r.p.entity_id, r.p.pm25, r.p.aqi],
-    ).filter(Boolean);
+    return this._rows()
+      .flatMap((r) =>
+        r.g
+          ? [r.g.entities.fan, r.g.entities.air_quality, r.g.entities.pm25]
+          : r.h
+            ? [r.h.entity_id, r.h.fan, r.h.target_reached, r.h.tank_empty, r.h.tank_removed, r.h.cleaning_due]
+            : [r.p.entity_id, r.p.pm25, r.p.aqi],
+      )
+      .filter(Boolean);
   }
 
-  // one row: a group (Auto / Manual, levels) or a purifier (its modes, speeds)
+  // one row: a group (Auto / Manual, levels), a purifier (its modes, speeds) or
+  // a humidifier (its modes, mist levels)
   _view(r) {
     const hass = this._hass;
+    if (r.h) {
+      const v = humView(hass, r.h, r.h.entity_id);
+      return {
+        id: r.h.entity_id,
+        fan: r.h.fan,
+        humidifier: true,
+        photo: r.h.photo_url || null,
+        name: r.h.title,
+        offline: v.offline,
+        on: v.on,
+        alert: v.alert,
+        air: [
+          v.current != null ? `Humidity ${whole(v.current)} %` : null,
+          v.on && v.mode === v.targetMode && v.target != null ? `to ${whole(v.target)} %` : null,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        modes: v.modes,
+        mode: v.on ? v.mode : "",
+        speeds: Array.from({ length: v.count }, (_, i) => ({ value: String(i + 1), label: `Mist ${i + 1}` })),
+        speed: v.on && v.level ? String(v.level) : "",
+        speedName: "Mist",
+        count: v.count,
+      };
+    }
     if (r.g) {
       const v = groupView(hass, r.g);
       const pmId = r.g.entities.pm25;
@@ -951,17 +1363,26 @@ class LevoitListCard extends LevoitCardBase {
     const el = ev.target.closest("[data-act]");
     if (!el || el.disabled) return;
     const { act, id } = el.dataset;
+    const domain = id?.startsWith("humidifier.") ? "humidifier" : "fan";
     if (act === "more") this._moreInfo(id);
     else if (act === "power")
-      this._call("fan", this._hass.states[id]?.state === "on" ? "turn_off" : "turn_on", { entity_id: id });
+      this._call(domain, this._hass.states[id]?.state === "on" ? "turn_off" : "turn_on", { entity_id: id });
   }
 
   _onChange(ev) {
     const sel = ev.target.closest("select[data-act]");
     if (!sel || !sel.value) return;
     sel.blur();
-    const { act, id, count } = sel.dataset;
-    if (act === "mode") this._call("fan", "set_preset_mode", { entity_id: id, preset_mode: sel.value });
+    const { act, id, count, fan } = sel.dataset;
+    if (id.startsWith("humidifier.")) {
+      // a humidifier: its modes on the humidifier entity, the mist level on its fan
+      if (act === "mode") this._call("humidifier", "set_mode", { entity_id: id, mode: sel.value });
+      else if (act === "speed" && fan)
+        this._call("fan", "set_percentage", {
+          entity_id: fan,
+          percentage: Math.floor((Number(sel.value) * 100) / Number(count)),
+        });
+    } else if (act === "mode") this._call("fan", "set_preset_mode", { entity_id: id, preset_mode: sel.value });
     else if (act === "speed") {
       if (sel.value === "turbo") this._call("fan", "set_preset_mode", { entity_id: id, preset_mode: "Turbo" });
       // the lowest percentage of that speed or level
@@ -988,24 +1409,28 @@ class LevoitListCard extends LevoitCardBase {
     const views = this._rows().map((r) => this._view(r));
     const { columns } = this._size(0);
     const narrow = columns <= 6;
-    const devices = views.filter((v) => !v.group);
-    const offline = devices.filter((v) => v.offline).length;
-    const groups = views.length - devices.length;
-    const summary = devices.length
-      ? `${devices.filter((v) => v.on).length} of ${devices.length} purifier${devices.length === 1 ? "" : "s"} running${
-          offline ? ` · ${offline} offline` : ""
-        }`
-      : `${groups} group${groups === 1 ? "" : "s"}`;
-    const title = c.title ?? "Air purifiers";
+    const purifiers = views.filter((v) => !v.group && !v.humidifier);
+    const humidifiers = views.filter((v) => v.humidifier);
+    const groups = views.filter((v) => v.group).length;
+    const count = (list, noun) =>
+      list.length
+        ? `${list.filter((v) => v.on).length} of ${list.length} ${noun}${list.length === 1 ? "" : "s"} running`
+        : "";
+    const offline = [...purifiers, ...humidifiers].filter((v) => v.offline).length;
+    const summary =
+      [count(purifiers, "purifier"), count(humidifiers, "humidifier"), offline ? `${offline} offline` : ""]
+        .filter(Boolean)
+        .join(" · ") || `${groups} group${groups === 1 ? "" : "s"}`;
+    const title = c.title ?? "Levoit";
     const head = `<div class="lhead">${title ? `<div class="trunc nm lg">${esc(title)}</div>` : ""}<div class="trunc muted st">${esc(
       summary,
     )}</div></div>`;
-    if (!views.length) return `<div class="list">${head}<div class="msg">No Levoit purifiers</div></div>`;
+    if (!views.length) return `<div class="list">${head}<div class="msg">No Levoit devices</div></div>`;
 
     const select = (v, act, label, options, value, width) =>
-      `<span class="sel sm"${width ? ` style="${width}"` : ""}><select data-act="${act}" data-id="${esc(v.id)}" data-count="${
-        v.count
-      }" aria-label="${esc(`${label} for ${v.name}`)}" ${v.offline ? "disabled" : ""}>${[
+      `<span class="sel sm"${width ? ` style="${width}"` : ""}><select data-act="${act}" data-id="${esc(v.id)}"${
+        v.fan ? ` data-fan="${esc(v.fan)}"` : ""
+      } data-count="${v.count}" aria-label="${esc(`${label} for ${v.name}`)}" ${v.offline ? "disabled" : ""}>${[
         ...(value ? [] : [{ value: "", label: v.on || act === "speed" ? "—" : "Off" }]),
         ...options,
       ]
@@ -1014,20 +1439,22 @@ class LevoitListCard extends LevoitCardBase {
     const row = (v) => {
       const air = v.offline
         ? "Unavailable"
-        : v.pm != null
-          ? `PM2.5 ${whole(v.pm)} µg/m³${v.quality ? ` · ${AQI_WORDS[v.quality]}` : ""}`
-          : v.quality
-            ? AQI_WORDS[v.quality]
-            : v.hasPm
-              ? "PM2.5 —"
-              : "No air sensor";
+        : v.humidifier
+          ? v.alert || v.air || "No humidity sensor"
+          : v.pm != null
+            ? `PM2.5 ${whole(v.pm)} µg/m³${v.quality ? ` · ${AQI_WORDS[v.quality]}` : ""}`
+            : v.quality
+              ? AQI_WORDS[v.quality]
+              : v.hasPm
+                ? "PM2.5 —"
+                : "No air sensor";
       const who = `<span class="icn xs${v.photo ? " photo" : ""}${v.offline ? " offline" : v.on ? " on" : ""}" aria-hidden="true">${icon(
-        v.group ? "group" : "purifier",
+        v.group ? "group" : v.humidifier ? "humidifier" : "purifier",
       )}${photoImg(v.photo)}</span>
         <div class="who" data-act="more" data-id="${esc(v.id)}"><div class="trunc nm${v.group ? " grp" : ""}">${esc(v.name)}</div>
-          <div class="trunc air${v.offline ? " bad-text" : " muted"}"><span class="dot${v.quality ? ` q${v.quality}` : ""}"></span>${esc(
-            air,
-          )}</div></div>`;
+          <div class="trunc air${v.offline ? " bad-text" : v.alert ? " low-text" : " muted"}">${
+            v.humidifier ? icon("drop", "air-i") : `<span class="dot${v.quality ? ` q${v.quality}` : ""}"></span>`
+          }${esc(air)}</div></div>`;
       // no modes (offline, or a purifier without any): an empty slot keeps the columns
       const mode = !controls.has("mode")
         ? ""
@@ -1048,7 +1475,15 @@ class LevoitListCard extends LevoitCardBase {
         }</div>`;
       return `<div class="lrow${v.sub ? " sub" : ""}">${who}${mode}${speed}${power}</div>`;
     };
-    return `<div class="list${narrow ? " narrow" : ""}">${head}<div class="rows">${views.map(row).join("")}</div></div>`;
+    // purifiers (and groups) and humidifiers in sections of their own, when there are both
+    const rest = views.filter((v) => !v.humidifier);
+    const both = rest.length && humidifiers.length;
+    const section = (label, list) =>
+      list.length ? `${both ? `<div class="lsec muted">${label}</div>` : ""}${list.map(row).join("")}` : "";
+    return `<div class="list${narrow ? " narrow" : ""}">${head}<div class="rows">${section("Air purifiers", rest)}${section(
+      "Humidifiers",
+      humidifiers,
+    )}</div></div>`;
   }
 }
 
@@ -1069,6 +1504,10 @@ const LIST_STYLE = `
 .nm.grp { font-weight: 500; }
 .lrow .nm:not(.grp), .nrow .nm:not(.grp) { font-weight: 400; }
 .air { display: flex; align-items: center; gap: 5px; font-size: 12px; }
+.air .air-i { width: 11px; height: 11px; color: var(--primary-color); }
+.air.low-text .air-i { color: inherit; }
+.lsec { padding: 12px 0 4px; font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.04em; }
+.lsec:first-child { padding-top: 0; }
 .slot { flex: none; }
 .pwr.sm { width: 36px; height: 36px; }
 .pwr.sm .i { width: 16px; height: 16px; }
@@ -1078,6 +1517,8 @@ const LIST_STYLE = `
 
 customElements.get("levoit-purifier-card") || customElements.define("levoit-purifier-card", LevoitPurifierCard);
 customElements.get("levoit-group-card") || customElements.define("levoit-group-card", LevoitGroupCard);
+customElements.get("levoit-humidifier-card") ||
+  customElements.define("levoit-humidifier-card", LevoitHumidifierCard);
 customElements.get("levoit-list-card") || customElements.define("levoit-list-card", LevoitListCard);
 
 window.customCards = window.customCards || [];
@@ -1093,9 +1534,15 @@ for (const card of [
     description: "A Levoit ESPHome purifier group: its air, CADR, purifiers, Auto / Manual and level. From 12 × 5 down to 3 × 1.",
   },
   {
+    type: "levoit-humidifier-card",
+    name: "Levoit humidifier",
+    description:
+      "A Levoit humidifier: power, humidity, target, temperature, tank, mode and mist level. From 12 × 4 down to 3 × 1.",
+  },
+  {
     type: "levoit-list-card",
     name: "Levoit list",
-    description: "Groups and purifiers in rows, each with mode, speed or level, and power.",
+    description: "Groups, purifiers and humidifiers in rows, each with mode, speed, level or mist, and power.",
   },
 ])
   if (!window.customCards.some((c) => c.type === card.type))

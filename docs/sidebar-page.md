@@ -69,8 +69,9 @@ The night light stays a Home Assistant light entity; the page only calls it.
 
 Cards for any Home Assistant dashboard, for every user (not only admins). The
 integration loads them on every page: no resource to add. In the dashboard
-editor, *Add card* lists them as **Levoit purifier**, **Levoit group** and
-**Levoit list**.
+editor, *Add card* lists them as **Levoit purifier**, **Levoit group**,
+**Levoit humidifier** and **Levoit list**. Each card's picker offers only its
+own kind: purifiers, groups or humidifiers.
 
 ### Purifier card
 
@@ -119,12 +120,38 @@ group shows its air quality (its own thresholds, 1–4).
 
 <img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/cards-group.png?v=0.6.8" width="720" alt="The group card in its sizes: large with the level bars, PM2.5, AQI index, CADR, its purifiers, Auto or Manual and the levels; medium; small with Auto and the levels in one row; compact">
 
+### Humidifier card
+
+```yaml
+type: custom:levoit-humidifier-card
+entity: humidifier.bedroom   # the humidifier entity (OasisMist 450S, LV600S, Superior 6000S)
+show: [humidity, temperature, mist, water]   # no key: all; a new card lists them
+controls: [target, mode, mist]               # default: all
+grid_options:
+  columns: 12   # 6 = medium / small, 3 = compact
+  rows: 4       # 4 = large / medium, 2 = small, 1 = compact
+```
+
+**Large** (12 × 4): the status ("Auto · to 55 % · target reached"), tiles for
+the humidity, target, temperature and current mist level, a target slider, the
+mist levels and a mode list. **Medium** (6 × 4): the humidity large with the
+target, temperature and mist, the slider and the modes. **Small** (6 × 2): the
+target with − and + (5 % steps). **Compact** (6 × 1 or 3 × 1): the state and
+the humidity. *Tank out*, *Tank empty* and *Cleaning due* show as a warning.
+
+The card calls the humidifier entity, so a new target switches a running unit
+to the mode that follows it first, as the entity does (Auto on the OasisMist
+450S, Humidity on the LV600S and Superior 6000S). The mist levels set the fan:
+in Manual they show the level, in the other modes they are dimmed, and picking
+one switches to Manual.
+
 ### List card
 
 ```yaml
 type: custom:levoit-list-card
-title: Air purifiers
-items: all            # groups / devices / a list of group ids and fan ids
+title: Levoit
+items: all            # purifiers (groups and purifiers) / groups / devices /
+                      # humidifiers / a list of group ids, fans and humidifiers
 nest_members: true    # the purifiers under their group
 controls: [mode, speed, power]
 grid_options:
@@ -132,8 +159,11 @@ grid_options:
   rows: auto
 ```
 
-A row per group and purifier: its PM2.5 and air quality, the mode and the
-speed (for a group the level) as lists, and power. The name opens the dialog.
+A row per group, purifier and humidifier: a purifier's PM2.5 and air quality,
+a humidifier's humidity and target (or its tank warning), the mode and the
+speed (for a group the level, for a humidifier the mist level) as lists, and
+power. With both kinds, purifiers (and their groups) and humidifiers each get
+a section. The name opens the dialog.
 
 <img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/cards-list.png?v=0.6.8" width="720" alt="The list card: a group with its two purifiers under it, then the other purifiers, each with PM2.5, mode, speed or level and power; narrow at 6 columns with the lists on a second line">
 

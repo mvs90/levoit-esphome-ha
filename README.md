@@ -41,7 +41,7 @@ cleaning reminder. [More](docs/sidebar-page.md#device-page)
 
 ### Dashboard cards
 
-Three cards for any dashboard and every user, not only admins. They load by
+Four cards for any dashboard and every user, not only admins. They load by
 themselves, with no resource to add.
 [More](docs/sidebar-page.md#dashboard-cards)
 
@@ -53,7 +53,9 @@ themselves, with no resource to add.
 
 <img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/cards-group.png?v=0.8.1" width="720" alt="The group card in its sizes: large with the level bars, PM2.5, AQI index, CADR, its purifiers, Auto or Manual and the levels; medium; small with Auto and the levels in one row; compact">
 
-**List card:** a row per group and purifier, the purifiers under their group, with PM2.5, mode, speed or level and power.
+**Humidifier card:** one humidifier in four sizes: humidity, target with a slider, temperature, tank warnings, the mist levels and the modes.
+
+**List card:** a row per group, purifier and humidifier, the purifiers under their group and the humidifiers in a section of their own, with PM2.5 or humidity, mode, speed, level or mist, and power.
 
 <img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/cards-list.png?v=0.8.1" width="720" alt="The list card: a group with its two purifiers under it, then the other purifiers, each with PM2.5, mode, speed or level and power">
 

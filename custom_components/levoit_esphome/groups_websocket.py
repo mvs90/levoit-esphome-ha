@@ -12,7 +12,8 @@
 
 And for the dashboard cards, any user (read only):
 
-* levoit_esphome/cards: every purifier and group with the entities a card shows
+* levoit_esphome/cards: every purifier, group and humidifier with the entities a
+  card shows
 """
 
 from __future__ import annotations
@@ -23,10 +24,11 @@ import probatio
 
 from homeassistant.components import websocket_api
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
-from .const import DOMAIN, SIGNAL_COORDINATOR
+from .const import DOMAIN, HUMIDIFIER_MODELS, SIGNAL_COORDINATOR
+from .controls import match_controls
 from .groups import GroupManager, has_sleep, speeds_of
 from .groups_logic import GroupError
 
@@ -208,7 +210,57 @@ def cards_snapshot(manager: GroupManager) -> dict[str, Any]:
         }
         for group_id, config in sorted(manager.groups.items(), key=lambda i: i[1].name.lower())
     ]
-    return {"purifiers": purifiers, "groups": groups}
+    return {
+        "purifiers": purifiers,
+        "groups": groups,
+        "humidifiers": humidifiers_snapshot(manager.hass, manager.coordinator),
+    }
+
+
+# a humidifier's ESPHome entities on its card: card key -> controls.py key
+HUMIDIFIER_CARD_KEYS = {
+    "target": "number.humidity_target",
+    "humidity": "sensor.humidity",
+    "temperature": "sensor.temperature",
+    "mist_level": "sensor.mist_level",
+    "target_reached": "binary_sensor.target_reached",
+    "tank_empty": "binary_sensor.water_tank_empty",
+    "tank_removed": "binary_sensor.tank_removed",
+    "cleaning_due": "binary_sensor.cleaning_due",
+}
+
+
+@callback
+def humidifiers_snapshot(
+    hass: HomeAssistant, coordinator: LevoitEsphomeCoordinator
+) -> list[dict[str, Any]]:
+    """The humidifiers for the cards: their humidifier entity, fan and sensors."""
+    data = coordinator.data
+    ent_reg = er.async_get(hass)
+    out = []
+    for device in data.devices.values() if data else ():
+        if device.model not in HUMIDIFIER_MODELS:
+            continue
+        entity_id = ent_reg.async_get_entity_id("humidifier", DOMAIN, f"{device.mac}-humidifier")
+        if entity_id is None:
+            continue
+        controls = match_controls(
+            hass, device.esphome_device_id, device.model, device.control_names
+        )
+        entry = dr.async_get(hass).async_get(device.esphome_device_id)
+        out.append(
+            {
+                "entity_id": entity_id,
+                "name": device.name,
+                "title": device.title,
+                "model": device.model,
+                "photo_url": coordinator.photo_url(device.model),
+                "area_id": entry.area_id if entry else None,
+                "fan": controls.get("fan.humidifier") or controls.get("fan.fan"),
+                **{key: controls.get(ref) for key, ref in HUMIDIFIER_CARD_KEYS.items()},
+            }
+        )
+    return sorted(out, key=lambda h: h["title"].lower())
 
 
 @websocket_api.websocket_command({probatio.Required("type"): "levoit_esphome/cards"})
@@ -216,7 +268,7 @@ def cards_snapshot(manager: GroupManager) -> dict[str, Any]:
 def ws_cards(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
-    """The purifiers and groups for the dashboard cards (any user)."""
+    """The purifiers, groups and humidifiers for the dashboard cards (any user)."""
     if (manager := _manager_or_error(hass, connection, msg)) is not None:
         connection.send_result(msg["id"], cards_snapshot(manager))
 
