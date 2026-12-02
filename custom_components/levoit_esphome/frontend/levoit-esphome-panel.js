@@ -4125,7 +4125,13 @@ class LevoitEsphomePanel extends HTMLElement {
     // the timer number counts minutes, or hours on the Superior 6000S
     const hours = timer.attributes.unit_of_measurement === "h";
     const max = (Number(timer.attributes.max) || (hours ? 12 : 1440)) * (hours ? 60 : 1);
-    const usable = this._usable(timer);
+    // "unknown" is a timer never set since the ESP started: the OasisMist 450S
+    // and Classic 300S report it only then
+    const fan = this._pageFan();
+    const ready = this._usable(timer) || (timer.state === "unknown" && this._usable(fan));
+    // these two count down on the ESP, which clears a timer while the unit is off
+    const needsOn = ["OASISMIST450S", "CLASSIC300S"].includes(this._page.model) && fan?.state === "off";
+    const usable = ready && !needsOn;
     // whole minutes (hours) the timer number takes, up to its max
     const presets = (hours ? [60, 120, 240, 480, 720] : [30, 60, 120, 240, 480, 720]).filter((m) => m <= max);
     const set = (minutes, text, cls) =>
@@ -4139,9 +4145,11 @@ class LevoitEsphomePanel extends HTMLElement {
           }</span></div>
           ${total ? `<div class="bar"><span style="width:${Math.min(100, Math.round((left / total) * 100))}%"></span></div>` : ""}
         </div>`
-      : `<div class="muted pad">No timer running. Pick a time to turn the ${
-          this._humidifier() ? "humidifier" : "purifier"
-        } off.</div>`;
+      : `<div class="muted pad">No timer running. ${
+          needsOn
+            ? "Turn the humidifier on to set one."
+            : `Pick a time to turn the ${this._humidifier() ? "humidifier" : "purifier"} off.`
+        }</div>`;
     return this._section(
       "Timer",
       [

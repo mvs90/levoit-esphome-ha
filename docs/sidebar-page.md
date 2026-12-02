@@ -60,7 +60,7 @@ Then:
 | *Auto* (OasisMist 450S) / *Auto* or *Sleep* (Classic 300S) / *Humidity* (LV600S, Superior 6000S) | target humidity (a running unit goes to that mode first), auto off (in Auto only), humidity mode, auto profile | as the model has them |
 | *Mist* | warm mist (off, 1–3) | OasisMist 450S, LV600S |
 | *Drying* | drying now, dry level, auto dry after power off and when the water runs out | Superior 6000S |
-| *Timer* | quick picks and the time left; in hours on the Superior 6000S | all |
+| *Timer* | quick picks and the time left; in hours on the Superior 6000S; with the unit on only on the OasisMist 450S and Classic 300S | all |
 | *Night light* | on / off, brightness, colour: the panel's three colours or any other | OasisMist 450S |
 | *Display & panel* | display, child lock | as the model has them |
 | *Water & cleaning* | tank in place, water, the cleaning reminder with its interval, *Cleaning done* | tank and water as the model reports them; the reminder on the OasisMist 450S |
