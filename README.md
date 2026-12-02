@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/logo.png?v=0.8.0" width="112" alt="Levoit ESPHome logo: a blue house with the letters LE, the E's middle arm a wave of air">
+<img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/logo.png?v=0.11.0" width="112" alt="Levoit ESPHome logo: a teal chip with the letters LE, the E's middle arm a wave of air">
 
 # Levoit ESPHome
 
