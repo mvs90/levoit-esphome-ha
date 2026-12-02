@@ -16,7 +16,8 @@ PM2.5, AQI (the level 1–4 and its word, *1 Very good* to *4 Poor*) and the
 current CADR, the filter left, and the time left when a timer runs. Chips under
 the model show an update that is out and the purifier's group (tinted while
 the group runs it). Offline cards keep their controls, greyed out. Click a
-card for the device's page.
+card for the device's page. With purifiers and humidifiers, each kind has a
+section of its own: *Air purifiers* first, then *Humidifiers*.
 
 <img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/overview.png?v=0.6.8" width="720" alt="Devices: purifiers as cards with power, mode and speed, PM2.5, AQI and CADR">
 

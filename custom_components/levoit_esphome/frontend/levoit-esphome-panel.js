@@ -128,6 +128,13 @@ const deviceShape = (model) => {
   return "core";
 };
 const isHumidifier = (model) => deviceShape(model) === "humidifier";
+// Purifiers and humidifiers apart, purifiers first: [heading, items] per kind
+// that has any. `modelOf` gives an item's model.
+const byKind = (items, modelOf) =>
+  [
+    ["Air purifiers", items.filter((x) => !isHumidifier(modelOf(x)))],
+    ["Humidifiers", items.filter((x) => isHumidifier(modelOf(x)))],
+  ].filter(([, list]) => list.length);
 // Add device's ESP choice: the XIAO boards from the top, shipped with the
 // panel (frontend/images), by the template's board
 const BOARD_IMAGES = {
@@ -1289,11 +1296,27 @@ class LevoitEsphomePanel extends HTMLElement {
           <th>Device</th><th>Hardware</th><th>Channel</th><th>Firmware</th>
           <th>Filter</th><th>ESPHome</th><th><span class="sr">Actions</span></th>
         </tr></thead>
-        <tbody>${devices.map((d) => this._row(d)).join("")}${pending
-          .map((p) => this._pendingRow(p))
-          .join("")}</tbody>
+        <tbody>${this._configRows(devices, pending)}</tbody>
       </table>
     </div>`;
+  }
+
+  // the devices, then the configs not flashed yet; air purifiers and
+  // humidifiers each under a row of their own when there are both
+  _configRows(devices, pending) {
+    const rows = [
+      ...devices.map((d) => ({ model: d.model, html: () => this._row(d) })),
+      ...pending.map((p) => ({ model: p.model, html: () => this._pendingRow(p) })),
+    ];
+    const kinds = byKind(rows, (r) => r.model);
+    return kinds
+      .map(
+        ([heading, list]) =>
+          `${kinds.length > 1 ? `<tr class="kind-row"><td colspan="7">${esc(heading)}</td></tr>` : ""}${list
+            .map((r) => r.html())
+            .join("")}`,
+      )
+      .join("");
   }
 
   // A config made by Add device whose ESP has not connected yet: flash it once
@@ -1941,18 +1964,25 @@ class LevoitEsphomePanel extends HTMLElement {
 
   _wzModelScreen() {
     const a = this._add;
-    const cards = a.options.models
-      .map((m) =>
-        this._wzOption(
-          "wz-model",
-          `data-model="${esc(m.model)}"`,
-          m.model === a.model,
-          this._wzPhoto(m.model, m.content),
-          esc(m.title),
-          m.content
-            ? `${this._wzNotes(m.content, { routes: false })}<span class="hint">ESP: ${esc(m.variants.map((v) => v.title).join(", "))}</span>`
-            : `${esc(m.model)} · ${esc(m.variants.map((v) => v.title).join(", "))}`,
-        ),
+    const card = (m) =>
+      this._wzOption(
+        "wz-model",
+        `data-model="${esc(m.model)}"`,
+        m.model === a.model,
+        this._wzPhoto(m.model, m.content),
+        esc(m.title),
+        m.content
+          ? `${this._wzNotes(m.content, { routes: false })}<span class="hint">ESP: ${esc(m.variants.map((v) => v.title).join(", "))}</span>`
+          : `${esc(m.model)} · ${esc(m.variants.map((v) => v.title).join(", "))}`,
+      );
+    // air purifiers and humidifiers each in a grid of their own
+    const kinds = byKind(a.options.models, (m) => m.model);
+    const grids = kinds
+      .map(
+        ([heading, models]) =>
+          `${kinds.length > 1 ? `<h3 class="wz-kind">${esc(heading)}</h3>` : ""}<div class="wz-grid models">${models
+            .map(card)
+            .join("")}</div>`,
       )
       .join("");
     const others = (a.options.others || [])
@@ -1965,9 +1995,9 @@ class LevoitEsphomePanel extends HTMLElement {
       )
       .join("");
     return `${this._wzHead(
-      "Which purifier?",
+      "Which device?",
       `The models with a template in tuct/levoit: Add device makes their config. Photos and notes from the <a href="https://github.com/tuct/levoit#readme" target="_blank" rel="noreferrer">tuct/levoit</a> gallery.`,
-    )}<div class="wz-grid models">${cards}</div>${
+    )}${grids}${
       others
         ? `<div class="wz-others"><h3>Not in Add device (yet)</h3>
           <p class="hint">These have a guide and YAML in tuct/levoit, but no template a config can be made from here. The guide opens in a new tab.</p>
@@ -2377,13 +2407,22 @@ class LevoitEsphomePanel extends HTMLElement {
     const pending = this._data?.pending || [];
     // loading, errors and no devices at all: as on the config tab
     if (this._error || !this._data || (!devices.length && !pending.length)) return this._body();
-    const cards = devices.map((d) => this._deviceCard(d)).join("");
+    // air purifiers and humidifiers each under a heading of their own
+    const kinds = byKind(devices, (d) => d.model);
+    const cards = kinds
+      .map(
+        ([heading, list]) =>
+          `${kinds.length > 1 ? `<h3 class="ov-kind">${esc(heading)}</h3>` : ""}<div class="overview">${list
+            .map((d) => this._deviceCard(d))
+            .join("")}</div>`,
+      )
+      .join("");
     const waiting = pending.length
       ? `<div class="muted overview-note">${pending.length} device${pending.length === 1 ? "" : "s"} not flashed yet: see <a href="${esc(
           this._base,
         )}/config" data-action="navigate" data-path="${esc(this._base)}/config">Updates &amp; config</a></div>`
       : "";
-    return `${this._overviewSummary(devices)}<div class="overview">${cards}</div>${waiting}`;
+    return `${this._overviewSummary(devices)}${cards}${waiting}`;
   }
 
   // "2 running · 4 off · 1 offline", and the device with the worst air
@@ -4801,6 +4840,9 @@ tbody tr:last-child td { border-bottom: none; }
 th:first-child, td:first-child { padding-left: 16px; }
 th:last-child, td:last-child { padding-right: 16px; }
 tr.has-update td:first-child { box-shadow: inset 3px 0 0 var(--warning-color, #ffa600); }
+/* the Air purifiers / Humidifiers heading rows */
+tr.kind-row td { padding-top: 16px; font-size: 12px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.04em;
+  color: var(--secondary-text-color); background: var(--secondary-background-color, rgba(127, 127, 127, 0.06)); }
 .device .name { font-weight: 500; }
 .sub { font-size: 12px; color: var(--secondary-text-color); margin-top: 2px; max-width: 280px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -4931,6 +4973,8 @@ b.lv-debug { font-weight: 600; color: var(--secondary-text-color); }
 .ov-summary a { color: var(--lv-accent-text); }
 .overview { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 16px; }
 .overview-note { margin: 16px 4px 0; font-size: 14px; }
+.ov-kind { margin: 24px 4px 10px; font-size: 14px; font-weight: 500; color: var(--secondary-text-color); }
+.ov-kind:first-of-type { margin-top: 0; }
 .dcard { padding: 16px; cursor: pointer; outline: none; transition: border-color 0.15s, box-shadow 0.15s;
   display: flex; flex-direction: column; gap: 14px;
   background: var(--ha-card-background, var(--card-background-color, #fff));
@@ -5426,6 +5470,8 @@ details.section[open] > summary { padding-bottom: 8px; }
     color: var(--secondary-text-color); margin-bottom: 1px; }
   td.device { grid-column: 1 / -1; }
   td.device::before { display: none !important; }
+  tr.kind-row { display: block; padding: 8px 16px; }
+  tr.kind-row td { padding: 0 !important; background: none; }
   td.device .name { font-size: 16px; }
   td.actions { grid-column: 1 / -1; text-align: left; display: flex; gap: 8px; margin-top: 4px; }
   td.actions .btn { margin: 0; flex: 1; }
@@ -5552,6 +5598,7 @@ button.wz-step:focus-visible .wz-dot { box-shadow: 0 0 0 3px var(--primary-color
 .wz-opt-text .hint .hint { margin-top: 4px; }
 .wz-others { border-top: 1px solid var(--divider-color); margin-top: 8px; padding-top: 4px; }
 .wz-others h3 { margin: 12px 20px 0; font-size: 14px; font-weight: 500; }
+.wz-kind { margin: 8px 20px 0; font-size: 14px; font-weight: 500; color: var(--secondary-text-color); }
 .wz-others > .hint { margin: 4px 20px 0; }
 .wz-opt.other { text-decoration: none; align-items: flex-start; }
 .wz-opt.other .wz-opt-text { flex: 1; }
