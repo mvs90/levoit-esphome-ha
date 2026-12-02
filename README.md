@@ -76,6 +76,8 @@ themselves, with no resource to add.
 
 **Humidifier card:** one humidifier in four sizes: humidity, target with a slider, temperature, tank warnings, the mist levels and the modes.
 
+<img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/cards-humidifier.png?v=0.11.0" width="720" alt="The humidifier card in its sizes: large with humidity, target, temperature, mist level, target slider, mist levels and mode; medium; small with the target; compact with the state only">
+
 **List card:** a row per group, purifier and humidifier, the purifiers under their group and the humidifiers in a section of their own, with PM2.5 or humidity, mode, speed, level or mist, and power.
 
 <img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/cards-list.png?v=0.8.1" width="720" alt="The list card: a group with its two purifiers under it, then the other purifiers, each with PM2.5, mode, speed or level and power">
@@ -115,6 +117,8 @@ the modes, and whether it is humidifying. A new target switches a running
 unit to the mode that follows it (Auto or Humidity), as the app does.
 [More](docs/entities.md#humidifier)
 
+<img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/humidifier-page.png?v=0.11.0" width="720" alt="The OasisMist 450S page: running in Manual at mist 3, with humidity, temperature and mist level, the 24 hour humidity history, and the settings for auto, mist, timer, night light, display, water and cleaning">
+
 ### Firmware updates
 
 Every ESPHome device built with the `levoit` or `philips` component is found
@@ -143,7 +147,7 @@ live; you flash it once over USB from the Device Builder, and after that,
 updates come over the air.
 [More](docs/updates.md#add-device)
 
-<img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/add-device-1-model.png?v=0.8.1" width="720" alt="Which purifier: the models with a template, each with its photo, status, CADR, how easy it is to open and the ESPs it has a template for; below them the models with a guide but no template">
+<img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/add-device-1-model.png?v=0.11.0" width="720" alt="Which device: the air purifiers with a template, then the humidifiers (OasisMist 450S, Superior 6000S), each with its photo, status, how easy it is to open and the ESPs it has a template for; below them the models with a guide but no template">
 
 <img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/add-device-2-esp.png?v=0.10.0" width="720" alt="Which ESP for the Levoit Core 300S, with Seeed XIAO ESP32-S3 picked: the guide's three steps as links (take it apart, add your own ESP32, put it back together) and the wiring diagram for the S3 on the board photo">
 

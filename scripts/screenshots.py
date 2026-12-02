@@ -13,12 +13,15 @@ repository's manifest (update it first). The pictures go to images/:
 
     overview.png       Devices
     device-page.png    a device's page (--device, else the first running purifier)
+    humidifier-page.png  a humidifier's page (--humidifier, else the first running one)
     groups.png         Purifier groups
     group-page.png     a group's page (--group, else the first group; none: skipped)
     group-editor.png   that group's editor
     panel-updates.png  Updates & config
+    add-device-1-model.png  Add device, step 1 (nothing is created)
     cards-purifier.png the purifier card in its sizes (that device first)
     cards-group.png    the group card in its sizes (that group first)
+    cards-humidifier.png  the humidifier card in its sizes (that humidifier first)
     cards-list.png     the list card, wide and narrow
 
 Each page picture is as tall as the page, at --width (default 1280) CSS pixels,
@@ -54,8 +57,7 @@ MEASURE = """e => {
 # sections of 12 columns, 56 px rows, 8 px gaps. rows "auto" grows with the card.
 SECTION_WIDTH = 492
 SHOW_CARDS = """async (sections) => {
-  await Promise.all(['levoit-purifier-card', 'levoit-group-card', 'levoit-list-card']
-    .map((t) => customElements.whenDefined(t)));
+  await Promise.all(sections.flat().map(({ type }) => customElements.whenDefined(type)));
   const hass = document.querySelector('home-assistant').hass;
   document.getElementById('lv-cards')?.remove();
   const root = document.createElement('div');
@@ -97,16 +99,28 @@ def card(type_: str, columns: int, rows: int | str, **config) -> dict:
     }
 
 
-def card_sections(snap: dict, fans: dict[str, str], device: str | None, group: str | None):
-    """The three card pictures: name -> sections, from levoit_esphome/cards."""
-    purifiers = sorted(
-        snap.get("purifiers", []),
-        key=lambda p: (
-            p["name"] != device,
-            fans.get(p["entity_id"]) != "on",
-            fans.get(p["entity_id"]) in (None, "unavailable"),
+def running_first(devices: list[dict], states: dict[str, str], first: str | None) -> list[dict]:
+    """The named one, then the running ones, the unavailable ones last."""
+    return sorted(
+        devices,
+        key=lambda d: (
+            d["name"] != first,
+            states.get(d["entity_id"]) != "on",
+            states.get(d["entity_id"]) in (None, "unavailable"),
         ),
     )
+
+
+def card_sections(
+    snap: dict,
+    states: dict[str, str],
+    device: str | None,
+    group: str | None,
+    humidifier: str | None,
+):
+    """The card pictures: name -> sections, from levoit_esphome/cards."""
+    purifiers = running_first(snap.get("purifiers", []), states, device)
+    humidifiers = running_first(snap.get("humidifiers", []), states, humidifier)
     groups = sorted(
         (g for g in snap.get("groups", []) if g.get("entities", {}).get("fan")),
         key=lambda g: g["id"] != group,
@@ -141,9 +155,21 @@ def card_sections(snap: dict, fans: dict[str, str], device: str | None, group: s
                 card("group", 3, 1, entity=pick(0)),
             ],
         ]
+    if humidifiers:
+        entity = [h["entity_id"] for h in humidifiers]
+        pick = lambda i: entity[i % len(entity)]  # noqa: E731
+        pictures["cards-humidifier"] = [
+            [card("humidifier", 12, 4, entity=pick(0))],
+            [
+                card("humidifier", 6, 4, entity=pick(0)),
+                card("humidifier", 6, 2, entity=pick(1)),
+                card("humidifier", 6, 1, entity=pick(0)),
+                card("humidifier", 3, 1, entity=pick(1)),
+            ],
+        ]
     if purifiers or groups:
         pictures["cards-list"] = [
-            [card("list", 12, "auto", title="Air purifiers")],
+            [card("list", 12, "auto", title="Levoit")],
             [card("list", 6, "auto", title="Groups", items="groups")],
         ]
     return pictures
@@ -157,6 +183,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--device", help="device name as in its page's URL (default: the first running purifier)"
     )
+    p.add_argument("--humidifier", help="humidifier's device name (default: the first running one)")
     p.add_argument("--group", help="group id for its page and editor (default: the first group)")
     p.add_argument("--out", type=pathlib.Path, default=ROOT / "images")
     p.add_argument("--width", type=int, default=1280)
@@ -309,6 +336,20 @@ async def main() -> int:  # noqa: PLR0912, PLR0915 - one run, top to bottom
         else:
             print("device-page skipped: no online device (--device NAME)")
 
+        snap = await ws({"type": "levoit_esphome/cards"})
+        states = await page.evaluate(
+            "() => Object.fromEntries(Object.entries(document.querySelector('home-assistant')"
+            ".hass.states).filter(([id]) => /^(fan|humidifier)[.]/.test(id))"
+            ".map(([id, s]) => [id, s.state]))"
+        )
+        humidifiers = running_first(snap.get("humidifiers", []), states, args.humidifier)
+        humidifier = args.humidifier or (humidifiers[0]["name"] if humidifiers else None)
+        if humidifier:
+            await open_(f"/device/{humidifier}")
+            await shoot("humidifier-page")
+        else:
+            print("humidifier-page and cards-humidifier skipped: no humidifier")
+
         await open_("/groups")
         await shoot("groups")
 
@@ -330,14 +371,12 @@ async def main() -> int:  # noqa: PLR0912, PLR0915 - one run, top to bottom
         await open_("/config")
         await shoot("panel-updates")
 
+        await open_("/add")
+        await shoot("add-device-1-model")
+
         # the dashboard cards, on the overview page as a sections view shows them
         await open_("")
-        snap = await ws({"type": "levoit_esphome/cards"})
-        fans = await page.evaluate(
-            "() => Object.fromEntries(Object.entries(document.querySelector('home-assistant')"
-            ".hass.states).filter(([id]) => id.startsWith('fan.')).map(([id, s]) => [id, s.state]))"
-        )
-        for name, sections in card_sections(snap, fans, device, group).items():
+        for name, sections in card_sections(snap, states, device, group, humidifier).items():
             if want and name not in want:
                 continue
             await page.mouse.move(0, 0)
