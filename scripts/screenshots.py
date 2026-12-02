@@ -183,9 +183,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--device", help="device name as in its page's URL (default: the first running purifier)"
     )
-    p.add_argument(
-        "--humidifier", help="humidifier's device name (default: the first running one)"
-    )
+    p.add_argument("--humidifier", help="humidifier's device name (default: the first running one)")
     p.add_argument("--group", help="group id for its page and editor (default: the first group)")
     p.add_argument("--out", type=pathlib.Path, default=ROOT / "images")
     p.add_argument("--width", type=int, default=1280)
