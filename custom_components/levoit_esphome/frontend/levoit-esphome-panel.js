@@ -560,9 +560,9 @@ class LevoitEsphomePanel extends HTMLElement {
 
   // the entities shown live: the open device's, or every device's on the overview
   _watched() {
-    if (this._view === "device") return Object.values(this._page?.controls || {});
-    if (this._view === "overview")
-      return (this._data?.devices || []).flatMap((d) => Object.values(d.controls || {}));
+    const live = (controls, d) => [...Object.values(controls || {}), d?.humidifier].filter(Boolean);
+    if (this._view === "device") return live(this._page?.controls, this._device(this._pageName));
+    if (this._view === "overview") return (this._data?.devices || []).flatMap((d) => live(d.controls, d));
     if (this._view === "groups") return (this._groups?.groups || []).flatMap((g) => g.members);
     if (this._view === "groupdetail") {
       const g = this._detailGroup();
@@ -2431,6 +2431,7 @@ class LevoitEsphomePanel extends HTMLElement {
     let off = 0;
     let offline = 0;
     let worst = null;
+    const tanks = [];
     for (const d of devices) {
       const fan = this._dfan(d);
       if (!fan) continue;
@@ -2440,6 +2441,13 @@ class LevoitEsphomePanel extends HTMLElement {
       }
       if (fan.state === "on") running++;
       else off++;
+      const water = this._water(d);
+      if (water)
+        tanks.push(
+          `<span><span class="low-water">${water}</span>: <a href="${esc(this._devicePath(d.name))}" data-action="navigate" data-path="${esc(
+            this._devicePath(d.name),
+          )}">${esc(d.title)}</a></span>`,
+        );
       const pm = this._dstate(d, "sensor.pm25");
       const value = this._usable(pm) ? parseFloat(pm.state) : NaN;
       if (Number.isFinite(value) && (!worst || value > worst.value)) worst = { d, value, unit: pm.attributes.unit_of_measurement };
@@ -2459,7 +2467,7 @@ class LevoitEsphomePanel extends HTMLElement {
             worst.unit ? ` ${esc(worst.unit)}` : ""
           }</span>`
         : "";
-    return `<div class="ov-summary">${`<span>${counts.join(" · ")}</span>`}${air}</div>`;
+    return `<div class="ov-summary">${`<span>${counts.join(" · ")}</span>`}${tanks.join("")}${air}</div>`;
   }
 
   _isOffline(d, fan) {
@@ -2470,6 +2478,15 @@ class LevoitEsphomePanel extends HTMLElement {
   _dstate(d, key) {
     const entityId = d.controls?.[key];
     return entityId ? this._hass?.states?.[entityId] || null : null;
+  }
+
+  // "Tank out", "Tank empty" or "": empty also after the unit has switched
+  // itself off for it, which the humidifier entity remembers
+  _water(d) {
+    if (!d) return "";
+    if (this._dstate(d, "binary_sensor.tank_removed")?.state === "on") return "Tank out";
+    const remembered = d.humidifier && this._hass?.states?.[d.humidifier]?.attributes?.out_of_water === true;
+    return remembered || this._dstate(d, "binary_sensor.water_tank_empty")?.state === "on" ? "Tank empty" : "";
   }
 
   // its fan: a purifier's, or a humidifier's (power, mode and mist level)
@@ -2561,7 +2578,9 @@ class LevoitEsphomePanel extends HTMLElement {
             )}<span class="bar"><span style="width:${value}%"></span></span>${Math.round(value)} %</span>`;
           })()
         : "";
+    const water = offline ? "" : this._water(d);
     const flags = [
+      water ? `<span class="chip warning">${water}</span>` : "",
       timerLeft > 0 && on && !offline ? `<span class="chip info">Off in ${esc(formatMinutes(timerLeft))}</span>` : "",
       d.update_available && !offline
         ? `<button class="chip warning chip-btn" data-action="navigate" data-path="${esc(this._base)}/config" title="Open Updates &amp; config">Update</button>`
@@ -3892,9 +3911,14 @@ class LevoitEsphomePanel extends HTMLElement {
     const noun = this._humidifier() ? "humidifier" : "purifier";
     if (this._state("binary_sensor.cover_open")?.state === "on")
       alerts.push(`The cover is open: the ${noun} stays off until it is closed.`);
-    if (this._state("binary_sensor.tank_removed")?.state === "on") alerts.push("The water tank is out.");
-    else if (this._state("binary_sensor.water_tank_empty")?.state === "on")
-      alerts.push("The water tank is empty: refill it.");
+    const water = this._water(this._device(this._pageName));
+    if (water === "Tank out") alerts.push("The water tank is out.");
+    else if (water)
+      alerts.push(
+        this._pageFan()?.state === "off"
+          ? "The water tank is empty and the humidifier is off: refill it, then turn it on again."
+          : "The water tank is empty: refill it.",
+      );
     if (this._state("binary_sensor.cleaning_due")?.state === "on")
       alerts.push("Time to clean the tank. Press Cleaning done below afterwards.");
     const error = this._state("text_sensor.error_message");
@@ -3948,6 +3972,7 @@ class LevoitEsphomePanel extends HTMLElement {
         if (timerLeft > 0) doing.push(`off in ${formatMinutes(timerLeft)}`);
       }
       const status = offline ? "Offline" : on ? "Running" : "Off";
+      const water = offline ? "" : this._water(this._device(this._pageName));
       const statusSub = offline ? "Not connected to Home Assistant" : doing.join(" · ");
       const speeds = Array.from({ length: count }, (_, i) => i + 1)
         .map(
@@ -3986,6 +4011,8 @@ class LevoitEsphomePanel extends HTMLElement {
         )}>${icon("power")}</button>
         <div class="hero-rows">
           <div class="hero-status"><span class="hs-title">${esc(status)}</span>${
+            water ? `<span class="chip warning">${water}</span>` : ""
+          }${
             statusSub ? `<span class="hs-sub">${esc(statusSub)}</span>` : ""
           }</div>
           <div class="hero-segs">
@@ -4260,7 +4287,10 @@ class LevoitEsphomePanel extends HTMLElement {
     const off = Boolean(reminder) && reminder.state !== "on";
     return this._section("Water & cleaning", [
       this._readout("binary_sensor.tank_removed", "Tank", { format: word("Removed", "In place") }),
-      this._readout("binary_sensor.water_tank_empty", "Water", { format: word("Empty", "OK") }),
+      this._readout("binary_sensor.water_tank_empty", "Water", {
+        // out of water stays until the refill, see _water
+        format: (state) => word("Empty", "OK")(this._water(this._device(this._pageName)) === "Tank empty" ? "on" : state),
+      }),
       this._toggle(
         "switch.cleaning_reminder",
         "Cleaning reminder",
@@ -5006,6 +5036,7 @@ b.lv-debug { font-weight: 600; color: var(--secondary-text-color); }
 .chip.bad-chip { background: var(--lv-q4-bg); color: var(--lv-q4-fg); padding: 1px 8px 1px 6px; }
 .dot-i { width: 7px; height: 7px; border-radius: 50%; background: var(--error-color, #db4437); }
 .dc-flags .chip { font-size: 11px; padding: 1px 8px; }
+.low-water { color: var(--warning-color, #ffa600); font-weight: 500; }
 .chip-btn { font: inherit; font-size: 12px; font-weight: 500; border: none; cursor: pointer; }
 .chip-btn:hover { filter: brightness(0.95); }
 .power.small { width: 44px; height: 44px; }

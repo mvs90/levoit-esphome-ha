@@ -28,7 +28,7 @@ from homeassistant.core import (
     HomeAssistant,
     callback,
 )
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_track_state_change_event
 
@@ -131,6 +131,10 @@ def _device_dict(
         "has_build_log": device.name in coordinator.build_logs,
         "build": coordinator.build_summary(device.name),
         "controls": controls,
+        # our humidifier entity, for what it remembers (out_of_water)
+        "humidifier": er.async_get(hass).async_get_entity_id(
+            "humidifier", DOMAIN, f"{device.mac}-humidifier"
+        ),
         "supported": page_supported(device.model, device.components, controls),
     }
 

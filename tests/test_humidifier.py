@@ -5,7 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_mock_service
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_mock_service,
+    mock_restore_cache,
+)
 from pytest_homeassistant_custom_component.typing import WebSocketGenerator
 
 from custom_components.levoit_esphome import humidifier
@@ -20,7 +24,7 @@ from homeassistant.components.humidifier import (
     ATTR_MODE,
     HumidifierAction,
 )
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, State
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from .conftest import add_esphome_device
@@ -68,7 +72,9 @@ def _fan(hass: HomeAssistant, entity_id: str, state: str, preset: str, modes: li
     hass.states.async_set(entity_id, state, {"preset_mode": preset, "preset_modes": modes})
 
 
-async def _oasismist(hass: HomeAssistant, *, fan_state: str = "on") -> dict[str, str]:
+async def _oasismist(
+    hass: HomeAssistant, *, fan_state: str = "on", humidifying: str = "on"
+) -> dict[str, str]:
     """An OasisMist 450S without a Device Builder config, in Manual."""
     hass.config.components.add("esphome")
     add_esphome_device(
@@ -93,7 +99,7 @@ async def _oasismist(hass: HomeAssistant, *, fan_state: str = "on") -> dict[str,
     _fan(hass, ids["fan.humidifier"], fan_state, "Manual", ["Manual", "Auto"])
     hass.states.async_set(ids["number.target_humidity"], "45", {"min": 40, "max": 80})
     hass.states.async_set(ids["sensor.humidity"], "48")
-    hass.states.async_set(ids["binary_sensor.humidifying"], "on")
+    hass.states.async_set(ids["binary_sensor.humidifying"], humidifying)
     await _setup(hass)
     return ids
 
@@ -384,3 +390,96 @@ async def test_entities_registered_later(hass: HomeAssistant) -> None:
     state = hass.states.get(entity_id)
     assert state.state == "on"
     assert state.attributes[ATTR_MODE] == "Auto"
+
+
+def _out_of_water(hass: HomeAssistant) -> bool | None:
+    entity_id = _humidifier_id(hass)
+    assert entity_id is not None
+    state = hass.states.get(entity_id)
+    assert state is not None
+    return state.attributes.get("out_of_water")
+
+
+async def _oasismist_tank(hass: HomeAssistant) -> dict[str, str]:
+    """The OasisMist 450S misting, with its two tank sensors."""
+    ids = await _oasismist(hass)
+    ids |= _add_entities(
+        hass,
+        HUMIDIFIER_MAC,
+        {
+            "binary_sensor.water_tank_empty": "Water Tank Empty",
+            "binary_sensor.tank_removed": "Tank Removed",
+        },
+    )
+    hass.states.async_set(ids["binary_sensor.water_tank_empty"], "off")
+    hass.states.async_set(ids["binary_sensor.tank_removed"], "off")
+    await hass.async_block_till_done()
+    return ids
+
+
+@pytest.mark.usefixtures("patch_sources")
+async def test_oasismist_remembers_empty_tank(hass: HomeAssistant) -> None:
+    """Out of water stays after the unit has switched itself off, until it mists again.
+
+    The order is the one a 450S on MCU 1.0.21 gave: the sensor goes off again
+    about 9 s later, with the power.
+    """
+    ids = await _oasismist_tank(hass)
+    empty, removed = ids["binary_sensor.water_tank_empty"], ids["binary_sensor.tank_removed"]
+    humidifying, fan = ids["binary_sensor.humidifying"], ids["fan.humidifier"]
+    assert _out_of_water(hass) is False
+
+    async def set_state(entity_id: str, state: str) -> None:
+        hass.states.async_set(entity_id, state, hass.states.get(entity_id).attributes)
+        await hass.async_block_till_done()
+
+    await set_state(empty, "on")
+    await set_state(humidifying, "off")
+    assert _out_of_water(hass) is True
+    # it switches itself off: the sensor first, then the fan
+    await set_state(empty, "off")
+    await set_state(fan, "off")
+    assert _out_of_water(hass) is True
+    # offline and back changes nothing
+    for entity_id in (fan, empty, removed, humidifying):
+        await set_state(entity_id, "unavailable")
+    for entity_id in (empty, removed, humidifying, fan):
+        await set_state(entity_id, "off")
+    assert _out_of_water(hass) is True
+    # on again without water: no mist
+    await set_state(fan, "on")
+    assert _out_of_water(hass) is True
+    # refilled from the top, the tank never out: it mists
+    await set_state(humidifying, "on")
+    assert _out_of_water(hass) is False
+
+
+@pytest.mark.usefixtures("patch_sources")
+async def test_oasismist_tank_out_clears_empty(hass: HomeAssistant) -> None:
+    """Taking the tank out counts as the refill."""
+    ids = await _oasismist_tank(hass)
+    hass.states.async_set(ids["binary_sensor.humidifying"], "off")
+    hass.states.async_set(ids["binary_sensor.water_tank_empty"], "on")
+    await hass.async_block_till_done()
+    hass.states.async_set(ids["binary_sensor.water_tank_empty"], "off")
+    await hass.async_block_till_done()
+    assert _out_of_water(hass) is True
+    hass.states.async_set(ids["binary_sensor.tank_removed"], "on")
+    await hass.async_block_till_done()
+    assert _out_of_water(hass) is False
+    hass.states.async_set(ids["binary_sensor.tank_removed"], "off")
+    await hass.async_block_till_done()
+    assert _out_of_water(hass) is False
+
+
+@pytest.mark.usefixtures("patch_sources")
+async def test_oasismist_empty_tank_survives_restart(hass: HomeAssistant) -> None:
+    """After a restart of Home Assistant the unit that is off still has its reason."""
+    hass.config.components.add("esphome")
+    mock_restore_cache(hass, [State("humidifier.bedroom", "off", {"out_of_water": True})])
+    ids = await _oasismist(hass, fan_state="off", humidifying="off")
+    assert _humidifier_id(hass) == "humidifier.bedroom"
+    assert _out_of_water(hass) is True
+    hass.states.async_set(ids["binary_sensor.humidifying"], "on")
+    await hass.async_block_till_done()
+    assert _out_of_water(hass) is False

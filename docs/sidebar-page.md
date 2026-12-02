@@ -50,6 +50,9 @@ and what their [humidifier entity](entities.md#humidifier) does not cover. On to
 mode and the mist level (the fan's speeds, 1–9 on the OasisMist 450S), what it does ("Auto · to 55
 %", "target reached"), humidity, temperature and the running mist level, and
 the humidity history. Alerts for a removed or empty tank and a due cleaning.
+An empty or removed tank also shows next to the status, on the device's card and
+in the line on top of the Devices tab; on the OasisMist 450S it stays there after
+the unit has switched itself off.
 Then:
 
 | Section | What | Models |
