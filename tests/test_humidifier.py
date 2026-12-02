@@ -392,6 +392,38 @@ async def test_entities_registered_later(hass: HomeAssistant) -> None:
     assert state.attributes[ATTR_MODE] == "Auto"
 
 
+@pytest.mark.usefixtures("patch_sources")
+@pytest.mark.parametrize(
+    ("preset", "switched"), [("Manual", ["Auto"]), ("Auto", []), ("Sleep", [])]
+)
+async def test_classic300s_target(hass: HomeAssistant, preset: str, switched: list[str]) -> None:
+    """Classic 300S: the target works in Auto and Sleep; only Manual is switched to Auto."""
+    hass.config.components.add("esphome")
+    add_esphome_device(
+        hass, "bedroom-humidifier", HUMIDIFIER_MAC, "Bedroom", "1.9.0 esphome", model="CLASSIC300S"
+    )
+    ids = _add_entities(
+        hass,
+        HUMIDIFIER_MAC,
+        {"fan.humidifier": "Humidifier", "number.target_humidity": "Target Humidity"},
+    )
+    _fan(hass, ids["fan.humidifier"], "on", preset, ["Manual", "Sleep", "Auto"])
+    hass.states.async_set(ids["number.target_humidity"], "45", {"min": 30, "max": 80})
+    await _setup(hass)
+    entity_id = _humidifier_id(hass)
+    assert hass.states.get(entity_id).attributes[ATTR_MODE] == preset
+
+    presets = async_mock_service(hass, "fan", "set_preset_mode")
+    values = async_mock_service(hass, "number", "set_value")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(humidifier, "MODE_TIMEOUT", 0.01)
+        await hass.services.async_call(
+            "humidifier", "set_humidity", {"entity_id": entity_id, "humidity": 60}, blocking=True
+        )
+    assert [c.data["preset_mode"] for c in presets] == switched
+    assert [c.data["value"] for c in values] == [60]
+
+
 def _out_of_water(hass: HomeAssistant) -> bool | None:
     entity_id = _humidifier_id(hass)
     assert entity_id is not None

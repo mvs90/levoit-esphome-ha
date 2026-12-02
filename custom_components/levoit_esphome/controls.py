@@ -39,6 +39,7 @@ SUPPORTED_MODELS = frozenset(
         "EVERESTAIR",
         "ELEVA300X",
         # humidifiers: what their humidifier entity does not cover
+        "CLASSIC300S",
         "OASISMIST450S",
         "LV600S",
         "SUPERIOR6000S",
@@ -160,6 +161,9 @@ MODEL_NAMES: dict[str, dict[str, tuple[str, ...]]] = {
         "number.humidity_target": ("Target Humidity Preset",),
     },
     "OASISMIST450S": {
+        "fan.humidifier": ("Humidifier",),
+    },
+    "CLASSIC300S": {
         "fan.humidifier": ("Humidifier",),
     },
     # The Superior 6000S's own names. Its "Timer Remaining" is a sensor in

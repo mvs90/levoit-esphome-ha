@@ -45,7 +45,7 @@ device's config does, when there is one).
 
 ### Humidifiers
 
-The OasisMist 450S, LV600S and Superior 6000S have a page too: the target,
+The Classic 300S, OasisMist 450S, LV600S and Superior 6000S have a page too: the target,
 and what their [humidifier entity](entities.md#humidifier) does not cover. On top: power, the
 mode and the mist level (the fan's speeds, 1–9 on the OasisMist 450S), what it does ("Auto · to 55
 %", "target reached"), humidity, temperature and the running mist level, and
@@ -57,7 +57,7 @@ Then:
 
 | Section | What | Models |
 |---|---|---|
-| *Auto* (OasisMist 450S) / *Humidity* (LV600S, Superior 6000S) | target humidity (a running unit goes to that mode first), auto off (in Auto only), humidity mode, auto profile | as the model has them |
+| *Auto* (OasisMist 450S) / *Auto* or *Sleep* (Classic 300S) / *Humidity* (LV600S, Superior 6000S) | target humidity (a running unit goes to that mode first), auto off (in Auto only), humidity mode, auto profile | as the model has them |
 | *Mist* | warm mist (off, 1–3) | OasisMist 450S, LV600S |
 | *Drying* | drying now, dry level, auto dry after power off and when the water runs out | Superior 6000S |
 | *Timer* | quick picks and the time left; in hours on the Superior 6000S | all |
@@ -67,6 +67,8 @@ Then:
 | *Filter* | life %, lifetime, reset | Superior 6000S |
 
 The night light stays a Home Assistant light entity; the page only calls it.
+
+<img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/humidifier-page.png?v=0.11.0" width="720" alt="The OasisMist 450S page: running in Manual at mist 3, with humidity, temperature and mist level, the 24 hour humidity history, and the settings for auto, mist, timer, night light, display, water and cleaning">
 
 
 ## Dashboard cards
@@ -148,6 +150,8 @@ to the mode that follows it first, as the entity does (Auto on the OasisMist
 450S, Humidity on the LV600S and Superior 6000S). The mist levels set the fan:
 in Manual they show the level, in the other modes they are dimmed, and picking
 one switches to Manual.
+
+<img src="https://raw.githubusercontent.com/tuct/levoit-esphome-ha/main/images/cards-humidifier.png?v=0.11.0" width="720" alt="The humidifier card in its sizes: large with humidity, target, temperature, mist level, target slider, mist levels and mode; medium; small with the target; compact with the state only">
 
 ### List card
 

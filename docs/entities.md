@@ -43,13 +43,15 @@ assistants and HomeKit. It only calls the ESPHome entities' own services.
 | On / off | the fan |
 | Target humidity, its range | the target number (*Target Humidity*; *Humidity Target* on the Superior 6000S, *Target Humidity Preset* on the LV600S) |
 | Current humidity | *Humidity* |
-| Mode, available modes | the fan's presets: Manual / Auto (OasisMist 450S), Manual / Sleep / Humidity (LV600S), the Superior 6000S's presets |
+| Mode, available modes | the fan's presets: Manual / Auto (OasisMist 450S), Manual / Sleep / Auto (Classic 300S), Manual / Sleep / Humidity (LV600S), the Superior 6000S's presets |
 | Action | off, *drying* while *Drying* is on (Superior 6000S), *humidifying* or *idle* from *Humidifying* |
 
 A new target switches a running humidifier to the mode that follows it first,
 as the app does: **Auto** on the OasisMist 450S, **Humidity** on the Superior
-6000S and the LV600S. A humidifier that is off only gets the new target, so
-moving the slider does not start it.
+6000S and the LV600S. The Classic 300S stays in Auto or Sleep and goes to
+Auto from Manual. A humidifier that is off only gets the new target, so
+moving the slider does not start it; the Classic 300S's component refuses a
+target while off, and the number goes back.
 
 The OasisMist 450S reports an empty tank for about 9 seconds, then switches
 itself off and stops reporting it. The humidifier entity keeps it in its
