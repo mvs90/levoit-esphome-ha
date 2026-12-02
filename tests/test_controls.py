@@ -82,7 +82,7 @@ def test_config_names() -> None:
 
 
 @pytest.mark.usefixtures("patch_sources")
-@pytest.mark.parametrize("model", ["LV600S", "OASISMIST450S"])
+@pytest.mark.parametrize("model", ["CLASSIC300S", "LV600S", "OASISMIST450S"])
 async def test_humidifier_model_sensor(
     hass: HomeAssistant, hass_ws_client: WebSocketGenerator, model: str
 ) -> None:

@@ -9,7 +9,8 @@ ESPHome entities' own services; the device itself is unchanged.
 
 A new target switches a running unit to the mode that follows it first, as the
 app does: Auto on the OasisMist 450S, Humidity on the Superior 6000S and the
-LV600S.
+LV600S. The Classic 300S follows the target in Auto and in Sleep: it stays in
+either, and goes to Auto from Manual.
 """
 
 from __future__ import annotations
@@ -68,11 +69,13 @@ _LOGGER = logging.getLogger(__name__)
 
 PARALLEL_UPDATES = 0
 
-# Model -> the fan preset that runs to the target humidity
-TARGET_MODES = {
-    "OASISMIST450S": "Auto",
-    "SUPERIOR6000S": "Humidity",
-    "LV600S": "Humidity",
+# Model -> the fan presets that run to the target humidity; a unit in another
+# one is switched to the first
+TARGET_MODES: dict[str, tuple[str, ...]] = {
+    "CLASSIC300S": ("Auto", "Sleep"),
+    "OASISMIST450S": ("Auto",),
+    "SUPERIOR6000S": ("Humidity",),
+    "LV600S": ("Humidity",),
 }
 
 # controls.py keys
@@ -298,14 +301,14 @@ class LevoitHumidifier(LevoitEsphomeEntity, HumidifierEntity):
         """
         target = self._require(self._controls.get(TARGET_KEY), "target humidity")
         device = self.device
-        mode = TARGET_MODES.get(device.model or "") if device else None
+        modes = TARGET_MODES.get(device.model or "", ()) if device else ()
         if (
-            mode is not None
+            modes
             and self.is_on
-            and self.mode != mode
-            and mode in (self.available_modes or ())
+            and self.mode not in modes
+            and modes[0] in (self.available_modes or ())
         ):
-            await self._async_switch_mode(mode)
+            await self._async_switch_mode(modes[0])
         await self.hass.services.async_call(
             NUMBER_DOMAIN,
             SERVICE_SET_VALUE,
