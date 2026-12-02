@@ -4,8 +4,8 @@
 
 # Levoit ESPHome
 
-**The Home Assistant integration for purifiers running the [tuct/levoit](https://github.com/tuct/levoit) firmware.**<br>
-Use them, run a room as one group, and update their firmware, all from Home Assistant.
+**The Home Assistant UI for your ESPHome-flashed air purifiers and humidifiers.**<br>
+Control them, run a room as one group, add new ones and keep their firmware up to date.
 
 [![HACS custom repository](https://img.shields.io/badge/HACS-custom-41BDF5)](#installation)
 [![Home Assistant 2026.11 or newer](https://img.shields.io/badge/Home%20Assistant-%E2%89%A5%202026.11-18BCF2?logo=homeassistant&logoColor=white)](#requirements)
@@ -17,6 +17,27 @@ Use them, run a room as one group, and update their firmware, all from Home Assi
 [Features](#features) · [Installation](#installation) · [Requirements](#requirements) · [Supported models](#supported-models) · [Documentation](#documentation)
 
 </div>
+
+For Levoit and Philips devices running the
+[tuct/levoit](https://github.com/tuct/levoit) firmware. ESPHome gives Home
+Assistant a list of entities per device; this integration turns them into pages,
+cards and groups:
+
+- **[Sidebar page](#your-purifiers-at-a-glance):** every purifier and humidifier as a card, with its controls and readings.
+- **[A page per device](#a-page-per-purifier):** all its settings, grouped, and the history of its air quality or humidity.
+- **[Dashboard cards](#dashboard-cards):** for purifiers, groups, humidifiers, and a list of them all.
+- **[Purifier groups](#air-purifier-groups):** a room's purifiers run as one, following your air sensors.
+- **[Humidifier entities](#humidifiers-as-humidifiers):** target humidity and modes for Home Assistant's own humidifier card, voice assistants and HomeKit.
+- **[Firmware updates](#firmware-updates):** under *Settings → Updates*, compiled by your ESPHome Device Builder and installed over the air.
+- **[Add device](#add-a-new-purifier):** from picking the model to a compiled config, step by step.
+
+Control goes through Home Assistant's ESPHome integration, without the
+manufacturer's cloud. The integration uses GitHub for releases, templates,
+guides and photos.
+
+**Not every model has everything.** The Levoit Sprout has no device page yet.
+The Philips purifiers are listed and get updates, but have no device page,
+groups or dashboard cards yet.
 
 ## Features
 
