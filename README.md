@@ -205,7 +205,7 @@ model, with your board and pins.
 
 | Model | XIAO ESP32-C3 | XIAO ESP32-S3 | Original ESP: updates through this integration |
 |---|---|---|---|
-| Levoit Classic 300S (not tested on hardware; until the next component release, pick the `main` channel) | ✓ | ✓ | no template: its flashing pads are not traced yet |
+| Levoit Classic 300S (works on a XIAO C3, the S3 is untested; until the next component release, pick the `main` channel) | ✓ | ✓ | no template: its flashing pads are not traced yet |
 | Levoit Core 200S | ✓ | ✓ | not tested yet |
 | Levoit Core 300S | ✓ | ✓ | not tested yet |
 | Levoit Core 400S | ✓ | ✓ | **works**: 1.3.1 → 1.7.2 ([walkthrough](docs/updates.md#original-esp-already-flashed-keep-it-updated)) |
