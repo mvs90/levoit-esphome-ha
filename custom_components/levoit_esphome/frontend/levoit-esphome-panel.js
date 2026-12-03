@@ -4459,18 +4459,15 @@ class LevoitEsphomePanel extends HTMLElement {
       for (const id of ids) {
         const points = result?.[id] || [];
         if (raw) {
-          const samples = points.map((point) => [
-            typeof point.lu === "number" ? point.lu * 1000 : Date.parse(point.last_updated),
-            Number.parseFloat(point.s ?? point.state),
-          ]).filter(([time]) => Number.isFinite(time));
-          // State history includes the state at start. Hold it until its next
-          // change, but leave gaps for unavailable or non-numeric states.
+          // Keep the timestamps of recorded changes, including transitions to unavailable.
           const readings = [];
-          let next = 0;
-          let value;
-          for (let time = start; time <= end; time += range.step) {
-            while (next < samples.length && samples[next][0] <= time) value = samples[next++][1];
-            if (Number.isFinite(value)) readings.push([time, value]);
+          for (const point of points) {
+            const time = typeof point.lu === "number" ? point.lu * 1000 : Date.parse(point.last_updated);
+            if (!Number.isFinite(time) || time > end) continue;
+            const value = Number.parseFloat(point.s ?? point.state);
+            const reading = [Math.max(start, time), Number.isFinite(value) ? value : null];
+            if (readings.at(-1)?.[0] === reading[0]) readings[readings.length - 1] = reading;
+            else readings.push(reading);
           }
           data[id] = readings;
         } else {
@@ -4479,7 +4476,7 @@ class LevoitEsphomePanel extends HTMLElement {
             .filter(([time, value]) => Number.isFinite(time) && value != null);
         }
       }
-      this._history = { name, range: rangeKey, start, end, at: Date.now(), data };
+      this._history = { name, range: rangeKey, start, end, at: Date.now(), data, recorded: raw };
       this._historyError = null;
     } catch (err) {
       if (name === this._historyKey()) this._historyError = err?.message || String(err);
@@ -4567,15 +4564,25 @@ class LevoitEsphomePanel extends HTMLElement {
   _plot(series, h) {
     const { width, height, top, bottom } = CHART;
     const y = (max) => (v) => top + (1 - v / max) * (height - top - bottom);
-    // a gap of more than two periods (device offline) breaks a line
+    // Statistics infer a gap from missing periods. Recorded states mark it explicitly.
     const gap = HISTORY_RANGES[h.range].step * 2.5;
     const runsOf = (points) => {
       const runs = [];
-      for (const pt of points) {
-        const run = runs[runs.length - 1];
-        if (run && pt[0] - run[run.length - 1][0] <= gap) run.push(pt);
-        else runs.push([pt]);
+      let run;
+      for (const point of points) {
+        const [time, value] = point;
+        if (value === null) {
+          if (run) run.push([time, run.at(-1)[1]]);
+          run = undefined;
+          continue;
+        }
+        if (!run || (!h.recorded && time - run.at(-1)[0] > gap)) {
+          run = [];
+          runs.push(run);
+        }
+        run.push(point);
       }
+      if (h.recorded && run && run.at(-1)[0] < h.end) run.push([h.end, run.at(-1)[1]]);
       return runs;
     };
     const axes = { left: "", right: "" };
@@ -4587,14 +4594,18 @@ class LevoitEsphomePanel extends HTMLElement {
       for (const [, v] of h.data[s.entity] || []) peak[s.axis] = Math.max(peak[s.axis], v);
     for (const s of series) {
       const points = h.data[s.entity] || [];
-      if (!points.length) continue;
+      const runs = runsOf(points);
+      if (!runs.length) continue;
       any = true;
       const max = niceMax(peak[s.axis]);
       const yOf = y(max);
       const base = yOf(0);
-      const line = (run) =>
-        run.map(([t, v], i) => `${i ? "L" : "M"}${this._x(t, h).toFixed(1)},${yOf(v).toFixed(1)}`).join("");
-      const runs = runsOf(points);
+      const line = (run) => run.map(([t, v], i) => {
+        const x = this._x(t, h).toFixed(1);
+        const y = yOf(v).toFixed(1);
+        if (!i) return `M${x},${y}`;
+        return h.recorded ? `H${x}V${y}` : `L${x},${y}`;
+      }).join("");
       if (s.area)
         paths.push(
           ...runs.map(
@@ -4692,6 +4703,18 @@ class LevoitEsphomePanel extends HTMLElement {
     if (this._hoverT !== null) this._showHover(this._hoverT);
   }
 
+  // The recorded state in effect at a time, including a recorded gap.
+  _recordedPoint(points, time) {
+    let low = 0;
+    let high = points.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (points[mid][0] <= time) low = mid + 1;
+      else high = mid;
+    }
+    return points[low - 1];
+  }
+
   _showHover(t) {
     const hist = this.shadowRoot?.querySelector?.(".hist");
     const h = this._history;
@@ -4704,10 +4727,13 @@ class LevoitEsphomePanel extends HTMLElement {
       hairs.forEach((line) => line.setAttribute("visibility", "hidden"));
       return;
     }
-    // snap to the nearest reading of any series
-    let snapped = null;
-    for (const points of Object.values(h.data))
-      for (const [pt] of points) if (snapped === null || Math.abs(pt - t) < Math.abs(snapped - t)) snapped = pt;
+    // Statistics snap to their reporting period. Recorded states hold between changes.
+    let snapped = t;
+    if (!h.recorded) {
+      snapped = null;
+      for (const points of Object.values(h.data))
+        for (const [pt] of points) if (snapped === null || Math.abs(pt - t) < Math.abs(snapped - t)) snapped = pt;
+    }
     if (snapped === null) return;
     this._hoverT = snapped;
     const x = this._x(snapped, h);
@@ -4732,7 +4758,10 @@ class LevoitEsphomePanel extends HTMLElement {
     tip.appendChild(time);
     const tolerance = HISTORY_RANGES[h.range].step / 2;
     for (const s of this._shownSeries()) {
-      const hit = (h.data[s.entity] || []).find(([pt]) => Math.abs(pt - snapped) <= tolerance);
+      const points = h.data[s.entity] || [];
+      const hit = h.recorded
+        ? this._recordedPoint(points, snapped)
+        : points.find(([pt]) => Math.abs(pt - snapped) <= tolerance);
       const unit = this._hass?.states?.[s.entity]?.attributes?.unit_of_measurement || "";
       const row = document.createElement("div");
       row.className = "tip-row";
@@ -4741,7 +4770,7 @@ class LevoitEsphomePanel extends HTMLElement {
         const index = s.index ? (h.data[s.index] || []).find(([pt]) => Math.abs(pt - snapped) <= tolerance) : null;
         const word = hit ? AQI_WORDS[this._bandLevel(s, hit[1])] || "—" : "—";
         value.textContent = index ? `${formatNumber(Math.round(index[1]))} · ${word}` : word;
-      } else value.textContent = hit ? `${formatNumber(Math.round(hit[1] * 10) / 10)}${unit ? ` ${unit}` : ""}` : "—";
+      } else value.textContent = hit?.[1] != null ? `${formatNumber(Math.round(hit[1] * 10) / 10)}${unit ? ` ${unit}` : ""}` : "—";
       const label = document.createElement("span");
       label.textContent = s.title;
       row.append(value, label);
