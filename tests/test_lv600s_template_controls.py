@@ -66,7 +66,7 @@ async def test_lv600s_panel_uses_fan_outside_purifier_groups(
         "switch.display": "Display",
         "number.humidity_target": "Target Humidity Preset",
         "sensor.mist_level": "Mist Level",
-        "number.warm_level": "Warm Level",
+        "number.warm_level": "Warm Mist Level",
         "number.timer": "Timer (min)",
         "text_sensor.timer_duration_remaining": "Timer Remaining",
         "text_sensor.timer_duration_initial": "Timer Duration",
@@ -101,7 +101,8 @@ async def test_shared_core_lv600s_with_renamed_entities(hass: HomeAssistant, as_
             {"platform": "template", "id": "humidifier_target_preset", "name": "Desired moisture"}
         ],
         "text_sensor": [
-            {"platform": "template", "id": "humidifier_timer_remaining", "name": "Countdown left"}
+            {"platform": "template", "id": "humidifier_timer_remaining", "name": "Countdown left"},
+            {"platform": "template", "id": "humidifier_mode_status", "name": "Current mode"},
         ],
     }
     assert component_model(config) == "LV600S"
@@ -114,6 +115,7 @@ async def test_shared_core_lv600s_with_renamed_entities(hass: HomeAssistant, as_
             "sensor.mist": "Mist output",
             "number.target": "Desired moisture",
             "sensor.timer": "Countdown left",
+            "sensor.mode": "Current mode",
         },
     )
     entry = er.async_get(hass).async_get(ids["fan.humidifier"])
@@ -123,5 +125,46 @@ async def test_shared_core_lv600s_with_renamed_entities(hass: HomeAssistant, as_
         "sensor.mist_level": ids["sensor.mist"],
         "number.humidity_target": ids["number.target"],
         "text_sensor.timer_duration_remaining": ids["sensor.timer"],
+        "text_sensor.reported_mode": ids["sensor.mode"],
     }
     assert page_supported("LV600S", {"levoit"}, found)
+
+
+@pytest.mark.usefixtures("patch_sources")
+async def test_lv600s_timer_subscription_follows_both_sources(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    hass.config.components.add("esphome")
+    add_esphome_device(hass, "living-humidifier", MAC, "Humidifier", None, model="LV600S")
+    numeric = _add_entities(hass, MAC, {"sensor.timer_seconds": "Timer Remaining Seconds"})[
+        "sensor.timer_seconds"
+    ]
+    registry = er.async_get(hass)
+    formatted = registry.async_get_or_create(
+        "sensor",
+        "esphome",
+        f"{MAC}-text_sensor-timer_remaining",
+        device_id=registry.async_get(numeric).device_id,
+        original_name="Timer Remaining",
+        suggested_object_id="formatted_timer",
+    ).entity_id
+    hass.states.async_set(numeric, "120")
+    hass.states.async_set(formatted, "2 min")
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+
+    await client.send_json_auto_id({"type": "levoit_esphome/subscribe"})
+    assert (await client.receive_json())["success"]
+
+    async def selected_timer() -> str:
+        event = await client.receive_json(timeout=3)
+        return event["event"]["devices"][0]["controls"]["text_sensor.timer_duration_remaining"]
+
+    assert await selected_timer() == formatted
+    # A countdown tick does not send a new device snapshot.
+    hass.states.async_set(numeric, "119")
+    await hass.async_block_till_done()
+    hass.states.async_set(formatted, "unavailable")
+    assert await selected_timer() == numeric
+    hass.states.async_set(formatted, "1 min 59 s")
+    assert await selected_timer() == formatted

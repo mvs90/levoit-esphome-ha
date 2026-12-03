@@ -26,6 +26,7 @@ from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
+TIMER_REMAINING = "text_sensor.timer_duration_remaining"
 _LV_TARGET_PRESET = "number.lv600s_target_preset"
 
 ESPHOME_DOMAIN = "esphome"
@@ -93,7 +94,7 @@ DEFAULT_NAMES: dict[str, tuple[str, ...]] = {
     # Timer
     "number.timer": ("Timer (min)", "Timer"),
     "text_sensor.timer_duration_initial": ("Timer Duration", "Timer Set"),
-    "text_sensor.timer_duration_remaining": ("Timer Remaining",),
+    TIMER_REMAINING: ("Timer Remaining",),
     # Display and panel
     "switch.display": ("Display",),
     "switch.child_lock": ("Child Lock",),
@@ -163,8 +164,9 @@ MODEL_NAMES: dict[str, dict[str, tuple[str, ...]]] = {
         "fan.fan": (),
         "fan.humidifier": ("Humidifier",),
         "number.humidity_target": ("Target Humidity Preset", "Target Humidity"),
-        "text_sensor.timer_duration_remaining": ("Timer Remaining", "Timer Remaining Seconds"),
-        "number.warm_level": ("Warm Level", "Warm Mist"),
+        TIMER_REMAINING: ("Timer Remaining", "Timer Remaining Seconds"),
+        "text_sensor.reported_mode": ("Operating Mode Status",),
+        "number.warm_level": ("Warm Level", "Warm Mist Level", "Warm Mist"),
     },
     "OASISMIST450S": {
         "fan.humidifier": ("Humidifier",),
@@ -233,7 +235,7 @@ def _lv600s_template_names(config: Mapping[str, Any]) -> dict[str, str]:
         "humidifier_warm": "number.warm_level",
         "humidifier_timer": "number.timer",
         "humidifier_timer_duration": "text_sensor.timer_duration_initial",
-        "humidifier_timer_remaining": "text_sensor.timer_duration_remaining",
+        "humidifier_timer_remaining": TIMER_REMAINING,
     }
     for platform in ("switch", "number", "text_sensor"):
         entries = config.get(platform)
@@ -259,6 +261,23 @@ def _candidates(key: str, model: str | None, configured: Mapping[str, str]) -> I
     yield from MODEL_NAMES.get(model or "", {}).get(key, ())
     if key not in MODEL_NAMES.get(model or "", {}):
         yield from DEFAULT_NAMES.get(key, ())
+
+
+def lv600s_timer_entities(
+    hass: HomeAssistant, device_id: str, configured: Mapping[str, str]
+) -> set[str]:
+    """The named countdown entities, including the currently unselected source."""
+    names = tuple(_norm(name) for name in _candidates(TIMER_REMAINING, "LV600S", configured))
+    suffixes = tuple(f" {name}" for name in names)
+    return {
+        entry.entity_id
+        for entry in er.async_entries_for_device(er.async_get(hass), device_id)
+        if entry.platform == ESPHOME_DOMAIN
+        and entry.domain == "sensor"
+        and entry.disabled_by is None
+        and entry.original_name
+        and f" {_norm(entry.original_name)}".endswith(suffixes)
+    }
 
 
 def _esphome_entity_type(unique_id: str) -> str | None:
@@ -329,7 +348,7 @@ def match_controls(
                     return
 
     for key in keys:
-        if model == "LV600S" and key == "text_sensor.timer_duration_remaining":
+        if model == "LV600S" and key == TIMER_REMAINING:
             # Prefer a reporting text timer; the registry can retain old sensors.
             for source, available_only in (
                 ("text_sensor", True),

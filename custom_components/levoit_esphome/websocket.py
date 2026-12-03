@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 import probatio
 
 from homeassistant.components import websocket_api
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import (
     CALLBACK_TYPE,
     Event,
@@ -33,7 +34,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_track_state_change_event
 
 from .const import CHANNEL_MAIN, CHANNEL_STABLE, DOMAIN, SIGNAL_COORDINATOR
-from .controls import match_controls, page_supported
+from .controls import lv600s_timer_entities, match_controls, page_supported
 from .device_builder import builder_page_url
 from .groups_websocket import async_register as async_register_groups
 from .onboarding_websocket import async_register as async_register_onboarding
@@ -199,23 +200,31 @@ def ws_subscribe(
 ) -> None:
     """Send the devices now and whenever they change.
 
-    Follows the coordinator across a reload of the entry, and the devices'
-    filter sensors (they change without a coordinator update).
+    Follows the coordinator across a reload of the entry, plus filter readings
+    and LV600S timer source availability between coordinator updates.
     """
     msg_id = msg["id"]
     unsub_coordinator: CALLBACK_TYPE | None = None
     unsub_states: CALLBACK_TYPE | None = None
-    tracked: frozenset[str] = frozenset()
+    tracked: set[str] = set()
+    filters: set[str] = set()
 
     @callback
     def send() -> None:
-        nonlocal unsub_states, tracked
+        nonlocal unsub_states, tracked, filters
         coordinator = _coordinator(hass)
         if coordinator is None or coordinator.data is None:
             return
-        wanted = frozenset(
-            d.filter_entity_id for d in coordinator.data.devices.values() if d.filter_entity_id
-        )
+        devices = coordinator.data.devices.values()
+        filters = {d.filter_entity_id for d in devices if d.filter_entity_id}
+        wanted = filters | {
+            entity_id
+            for device in devices
+            if device.model == "LV600S"
+            for entity_id in lv600s_timer_entities(
+                hass, device.esphome_device_id, device.control_names
+            )
+        }
         if wanted != tracked:
             if unsub_states is not None:
                 unsub_states()
@@ -227,7 +236,12 @@ def ws_subscribe(
 
     @callback
     def state_changed(event: Event[EventStateChangedData]) -> None:
-        send()
+        old = event.data["old_state"]
+        new = event.data["new_state"]
+        was_available = old is not None and old.state != STATE_UNAVAILABLE
+        is_available = new is not None and new.state != STATE_UNAVAILABLE
+        if event.data["entity_id"] in filters or is_available != was_available:
+            send()
 
     @callback
     def attach() -> None:
