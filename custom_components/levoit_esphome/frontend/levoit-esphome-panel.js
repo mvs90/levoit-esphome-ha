@@ -4121,19 +4121,23 @@ class LevoitEsphomePanel extends HTMLElement {
     if (!timer) return "";
     const left = timerLeftMinutes(this._state("text_sensor.timer_duration_remaining"));
     const total = parseDuration(this._state("text_sensor.timer_duration_initial")?.state) / 60;
-    const running = left > 0;
+
     // the timer number counts minutes, or hours on the Superior 6000S
     const hours = timer.attributes.unit_of_measurement === "h";
     const max = (Number(timer.attributes.max) || (hours ? 12 : 1440)) * (hours ? 60 : 1);
     // "unknown" is a timer never set since the ESP started: the OasisMist 450S
     // and Classic 300S report it only then
     const fan = this._pageFan();
+    const lv600s = this._page.model === "LV600S";
+    const pending = lv600s && fan?.state === "off" && this._usable(timer) ? Number(timer.state) : 0;
+    const queued = Number.isFinite(pending) && pending > 0;
+    const running = left > 0 && !queued;
     const ready = this._usable(timer) || (timer.state === "unknown" && this._usable(fan));
     // these two count down on the ESP, which clears a timer while the unit is off
     const needsOn = ["OASISMIST450S", "CLASSIC300S"].includes(this._page.model) && fan?.state === "off";
     const usable = ready && !needsOn;
     // whole minutes (hours) the timer number takes, up to its max
-    const presets = (hours ? [60, 120, 240, 480, 720] : [30, 60, 120, 240, 480, 720]).filter((m) => m <= max);
+    const presets = (hours ? [60, 120, 240, 480, 720] : [...(lv600s ? [1] : []), 30, 60, 120, 240, 480, 720]).filter((m) => m <= max);
     const set = (minutes, text, cls) =>
       `<button class="${cls}" ${usable ? "" : "disabled"} ${this._svc("number", "set_value", timer.entity_id, {
         value: hours ? minutes / 60 : minutes,
@@ -4145,6 +4149,7 @@ class LevoitEsphomePanel extends HTMLElement {
           }</span></div>
           ${total ? `<div class="bar"><span style="width:${Math.min(100, Math.round((left / total) * 100))}%"></span></div>` : ""}
         </div>`
+      : queued ? `<div class="muted pad">${esc(formatMinutes(pending))} starts when switched on.</div>`
       : `<div class="muted pad">No timer running. ${
           needsOn
             ? "Turn the humidifier on to set one."
@@ -4154,12 +4159,12 @@ class LevoitEsphomePanel extends HTMLElement {
       "Timer",
       [
         status,
-        `<div class="opts" role="group" aria-label="${running ? "New timer" : "Turn off in"}">${presets
+        `<div class="opts" role="group" aria-label="${running || queued ? "New timer" : "Turn off in"}">${presets
           .map((m) => set(m, formatMinutes(m), "opt"))
           .join("")}</div>`,
       ],
       "",
-      running ? set(0, "Cancel", "btn text") : "",
+      running || queued ? set(0, "Cancel", "btn text") : "",
     );
   }
 
