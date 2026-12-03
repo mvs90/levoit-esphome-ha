@@ -162,13 +162,14 @@ const parseDuration = (text) => {
   return part(/(\d+)\s*h/) * 3600 + part(/(\d+)\s*min/) * 60 + part(/(\d+)\s*s\b/);
 };
 
-// minutes left on a timer: its text sensor ("1 h 30 min"), or a sensor in h / min
+// minutes left on a timer: its text sensor ("1 h 30 min"), or a numeric duration sensor
 const timerLeftMinutes = (st) => {
   if (!st) return 0;
   const unit = st.attributes?.unit_of_measurement;
   const value = parseFloat(st.state);
   if (unit === "h") return Number.isFinite(value) ? value * 60 : 0;
   if (unit === "min") return Number.isFinite(value) ? value : 0;
+  if (unit === "s") return Number.isFinite(value) ? value / 60 : 0;
   return parseDuration(st.state) / 60;
 };
 
