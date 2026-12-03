@@ -861,6 +861,13 @@ class LevoitEsphomePanel extends HTMLElement {
   }
 
   async _callService(domain, service, entityId, args) {
+    const device = this._view === "device" ? this._page
+      : this._data?.devices?.find((d) => Object.values(d.controls || {}).includes(entityId));
+    const issue = this._mcuIssue(device);
+    if (issue) {
+      this._toast(issue);
+      return;
+    }
     try {
       await this._hass.callService(domain, service, { entity_id: entityId, ...args });
     } catch (err) {
@@ -2494,6 +2501,15 @@ class LevoitEsphomePanel extends HTMLElement {
     return this._dstate(d, "fan.fan") || this._dstate(d, "fan.humidifier");
   }
 
+  _mcuIssue(d) {
+    if (!d) return "";
+    if (d.controls?.["binary_sensor.mcu_connection"] &&
+        this._dstate(d, "binary_sensor.mcu_connection")?.state !== "on")
+      return "MCU disconnected";
+    if (this._dstate(d, "binary_sensor.mcu_fault")?.state === "on") return "MCU fault";
+    return "";
+  }
+
   _deviceCard(d) {
     const fan = this._dfan(d);
     const on = fan?.state === "on";
@@ -2503,7 +2519,8 @@ class LevoitEsphomePanel extends HTMLElement {
     const level = on ? Math.round((Number(a.percentage) || 0) / step) : 0;
     const offline = this._isOffline(d, fan);
     // speed buttons and the mode dropdown; picking either turns it on too
-    const dis = offline ? "disabled" : "";
+    const issue = this._mcuIssue(d);
+    const dis = offline || issue ? "disabled" : "";
     const presets = a.preset_modes || [];
     const current = on && presets.includes(a.preset_mode) ? a.preset_mode : "";
     const modeSelect =
@@ -2580,6 +2597,7 @@ class LevoitEsphomePanel extends HTMLElement {
         : "";
     const water = offline ? "" : this._water(d);
     const flags = [
+      issue ? `<span class="chip warning">${esc(issue)}</span>` : "",
       water ? `<span class="chip warning">${water}</span>` : "",
       timerLeft > 0 && on && !offline ? `<span class="chip info">Off in ${esc(formatMinutes(timerLeft))}</span>` : "",
       d.update_available && !offline
@@ -3733,7 +3751,7 @@ class LevoitEsphomePanel extends HTMLElement {
     const st = this._state(key);
     if (!st) return "";
     const on = st.state === "on";
-    const off = !this._usable(st) || dim;
+    const off = !this._usable(st) || dim || Boolean(this._mcuIssue(this._page));
     return this._setting(
       label,
       hint,
@@ -3747,7 +3765,7 @@ class LevoitEsphomePanel extends HTMLElement {
   _choices(key, label, hint, { dim = false, labels = {} } = {}) {
     const st = this._state(key);
     if (!st) return "";
-    const off = !this._usable(st) || dim;
+    const off = !this._usable(st) || dim || Boolean(this._mcuIssue(this._page));
     const buttons = (st.attributes.options || [])
       .map(
         (option) =>
@@ -3771,7 +3789,7 @@ class LevoitEsphomePanel extends HTMLElement {
     const a = st.attributes;
     const value = parseFloat(st.state);
     const known = !Number.isNaN(value);
-    const off = !this._usable(st) || dim;
+    const off = !this._usable(st) || dim || Boolean(this._mcuIssue(this._page));
     const shown = known ? `${formatNumber(value)}${(unit ?? a.unit_of_measurement) ? ` ${unit ?? a.unit_of_measurement}` : ""}` : "—";
     return this._setting(
       label,
@@ -3793,7 +3811,7 @@ class LevoitEsphomePanel extends HTMLElement {
     const a = st.attributes;
     const value = parseFloat(st.state);
     const known = !Number.isNaN(value);
-    const off = !this._usable(st) || dim || !known;
+    const off = !this._usable(st) || dim || Boolean(this._mcuIssue(this._page)) || !known;
     const step = Number(a.step) || 1;
     const show = format || ((v) => `${formatNumber(v)}${a.unit_of_measurement ? ` ${a.unit_of_measurement}` : ""}`);
     const button = (delta, text) => {
@@ -3908,6 +3926,8 @@ class LevoitEsphomePanel extends HTMLElement {
 
   _alerts() {
     const alerts = [];
+    const issue = this._mcuIssue(this._page);
+    if (issue) alerts.push(issue);
     const noun = this._humidifier() ? "humidifier" : "purifier";
     if (this._state("binary_sensor.cover_open")?.state === "on")
       alerts.push(`The cover is open: the ${noun} stays off until it is closed.`);
@@ -3947,7 +3967,8 @@ class LevoitEsphomePanel extends HTMLElement {
     ].join("");
     let controls = "";
     if (fan) {
-      const usable = this._usable(fan);
+      const issue = this._mcuIssue(this._page);
+      const usable = this._usable(fan) && !issue;
       const on = fan.state === "on";
       const a = fan.attributes;
       const step = Number(a.percentage_step) || 25;
@@ -3956,7 +3977,7 @@ class LevoitEsphomePanel extends HTMLElement {
       const turbo = this._page.model === "ELEVA300X";
       const speedName = (n) => (turbo && n === count ? "Turbo" : humid ? `Mist ${n}` : `Speed ${n}`);
       // what it is doing, in words: "Running · Auto · Room Size · off in 1 h"
-      const offline = !usable && fan.state !== "off";
+      const offline = !this._usable(fan) && fan.state !== "off";
       const autoMode = this._state("select.auto_mode");
       const timerLeft = timerLeftMinutes(this._state("text_sensor.timer_duration_remaining"));
       const doing = [];
@@ -4004,7 +4025,7 @@ class LevoitEsphomePanel extends HTMLElement {
       controls = `<div class="hero-controls">${photo ? deviceTile(this._page.model, photo, "hero-photo") : ""}
         <button class="power${on ? " on" : ""}" aria-label="${on ? "Turn off" : "Turn on"}" title="${
           on ? "Turn off" : "Turn on"
-        }" ${usable || fan.state === "off" ? "" : "disabled"} ${this._svc(
+        }" ${!issue && (usable || fan.state === "off") ? "" : "disabled"} ${this._svc(
           "fan",
           on ? "turn_off" : "turn_on",
           fan.entity_id,
@@ -4131,7 +4152,7 @@ class LevoitEsphomePanel extends HTMLElement {
     const ready = this._usable(timer) || (timer.state === "unknown" && this._usable(fan));
     // these two count down on the ESP, which clears a timer while the unit is off
     const needsOn = ["OASISMIST450S", "CLASSIC300S"].includes(this._page.model) && fan?.state === "off";
-    const usable = ready && !needsOn;
+    const usable = ready && !needsOn && !this._mcuIssue(this._page);
     // whole minutes (hours) the timer number takes, up to its max
     const presets = (hours ? [60, 120, 240, 480, 720] : [30, 60, 120, 240, 480, 720]).filter((m) => m <= max);
     const set = (minutes, text, cls) =>
@@ -4299,6 +4320,8 @@ class LevoitEsphomePanel extends HTMLElement {
     const reminder = this._state("switch.cleaning_reminder");
     const off = Boolean(reminder) && reminder.state !== "on";
     return this._section("Water & cleaning", [
+      this._readout("binary_sensor.mcu_connection", "MCU connection", { format: word("Connected", "Disconnected") }),
+      this._readout("binary_sensor.mcu_fault", "MCU fault", { format: word("Fault", "OK") }),
       this._readout("binary_sensor.tank_removed", "Tank", { format: word("Removed", "In place") }),
       this._readout("binary_sensor.water_tank_empty", "Water", {
         // out of water stays until the refill, see _water
