@@ -100,6 +100,27 @@ async def test_humidifier_model_sensor(
 
 
 @pytest.mark.usefixtures("patch_sources")
+async def test_classic_300s_fault_without_builder_config(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    hass.config.components.add("esphome")
+    add_esphome_device(
+        hass, "bedroom-humidifier", NO_CONFIG_MAC, "Bedroom", "1.8.0 esphome", model="CLASSIC300S"
+    )
+    ids = _add_entities(hass, NO_CONFIG_MAC, {"binary_sensor.fault": "Fault"})
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+
+    page = await _controls(client, "bedroom-humidifier")
+    assert page["from_config"] is False
+    assert page["controls"]["binary_sensor.mcu_fault"] == ids["binary_sensor.fault"]
+    await client.send_json_auto_id({"type": "levoit_esphome/subscribe"})
+    assert (await client.receive_json())["success"]
+    device = (await client.receive_json())["event"]["devices"][0]
+    assert device["controls"]["binary_sensor.mcu_fault"] == ids["binary_sensor.fault"]
+
+
+@pytest.mark.usefixtures("patch_sources")
 async def test_without_config(hass: HomeAssistant, hass_ws_client: WebSocketGenerator) -> None:
     """No Device Builder config: the default names, older spellings and prefixes match."""
     hass.config.components.add("esphome")

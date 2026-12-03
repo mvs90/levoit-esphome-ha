@@ -167,6 +167,7 @@ MODEL_NAMES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "CLASSIC300S": {
         "fan.humidifier": ("Humidifier",),
+        "binary_sensor.mcu_fault": ("Fault", "MCU Fault"),
     },
     # The Superior 6000S's own names. Its "Timer Remaining" is a sensor in
     # hours, matched as text_sensor.timer_duration_remaining (the page reads
