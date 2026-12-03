@@ -716,24 +716,35 @@ async def test_off_and_sleep_as_lowest(
 
 
 @pytest.mark.usefixtures("patch_sources")
-async def test_combined_sensors(hass: HomeAssistant, hass_ws_client: WebSocketGenerator) -> None:
+@pytest.mark.parametrize("kind", ["purifier", "automation"])
+async def test_combined_sensors(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, kind: str
+) -> None:
     """Two PM2.5 sensors: the highest by default, or their average."""
     _purifiers(hass)
     await _setup(hass)
     client = await hass_ws_client(hass)
-    group = await _save(client, members=MEMBERS, rise={"enabled": False})
+    group = await _save(client, kind=kind, members=MEMBERS, rise={"enabled": False})
+    listing = (await _call(client, {"type": "levoit_esphome/groups/list"}))["result"]
+    collection = "automations" if kind == "automation" else "groups"
+    entities = listing[collection][0]["entities"]
     _pm(hass, 10, "sensor.bedroom_pm25")
     _pm(hass, 60)
     await _settle(hass)
-    assert hass.states.get(LEVEL).state == "4"  # the highest: 60
+    assert hass.states.get(entities["level"]).state == "4"  # the highest: 60
 
     await _save(
-        client, id=group["id"], members=MEMBERS, rise={"enabled": False}, combine={"pm25": "avg"}
+        client,
+        id=group["id"],
+        kind=kind,
+        members=MEMBERS,
+        rise={"enabled": False},
+        combine={"pm25": "avg"},
     )
     await _settle(hass)
-    level = hass.states.get(LEVEL)
+    level = hass.states.get(entities["level"])
     assert level.state == "4"  # holds: down one level per hold time
-    quality = hass.states.get(AIR_QUALITY)
+    quality = hass.states.get(entities["air_quality"])
     assert quality.state == "3"  # the average: 35
     assert level.attributes["reason"] == "PM2.5 35 µg/m³ (average of 2)"
 
@@ -983,3 +994,433 @@ async def test_off_turns_off_paused_and_skips_off_and_offline(
     ]
     await _settle(hass)
     assert calls == []
+
+
+def _humidifier(hass: HomeAssistant, model: str, mac: str, suffix: str) -> str:
+    """Add a Levoit humidifier with the corresponding stock target entity name."""
+    hass.config.components.add("esphome")
+    fan = f"fan.{suffix}"
+    target = f"number.{suffix}_target"
+    humidity = f"sensor.{suffix}_humidity"
+    add_esphome_device(hass, suffix, mac, suffix, "1.7.0+10361cc esphome", model=model)
+    _add_entities(
+        hass,
+        mac,
+        {
+            fan: "Humidifier" if model == "LV600S" else "Fan",
+            target: "Target Humidity Preset" if model == "LV600S" else "Humidity Target",
+            humidity: "Humidity",
+        },
+    )
+    hass.states.async_set(fan, "off", {"percentage_step": 100 / 9})
+    hass.states.async_set(target, "58", {"unit_of_measurement": "%"})
+    hass.states.async_set(humidity, "43", {"unit_of_measurement": "%"})
+    return fan
+
+
+@pytest.mark.usefixtures("patch_sources")
+async def test_group_humidifier_membership_is_for_display(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Mixed groups expose entity mappings, keep membership, and drive only purifiers."""
+    calls = await _fake_fans(hass)
+    _purifiers(hass)
+    humidifier = _humidifier(hass, "LV600S", "de:ad:be:ef:00:04", "lv600s")
+    superior = _humidifier(hass, "SUPERIOR6000S", "de:ad:be:ef:00:05", "superior")
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+
+    group = await _save(
+        client,
+        kind="automation",
+        members=["fan.bedroom"],
+        humidifiers=[humidifier, superior],
+        mode="manual",
+        manual_level=2,
+    )
+    await _settle(hass)
+    assert group["humidifiers"] == [humidifier, superior]
+    assert hass_storage[STORAGE_KEY]["data"]["automations"][0]["humidifiers"] == [
+        humidifier,
+        superior,
+    ]
+    assert group["sensors"] == [
+        {"entity_id": "sensor.bedroom_pm25", "type": "pm25", "source": "auto"}
+    ]
+    assert calls and {entity_id for _, entity_id, _ in calls} == {"fan.bedroom"}
+    listing = (await _call(client, {"type": "levoit_esphome/groups/list"}))["result"]
+    assert {item["entity_id"] for item in listing["purifiers"]} == set(MEMBERS)
+    assert listing["groups"] == []
+    assert [item["id"] for item in listing["automations"]] == [group["id"]]
+    assert {
+        item["entity_id"]: (item["target"], item["humidity"], item["group_id"])
+        for item in listing["humidifiers"]
+    } == {
+        humidifier: ("number.lv600s_target", "sensor.lv600s_humidity", group["id"]),
+        superior: ("number.superior_target", "sensor.superior_humidity", group["id"]),
+    }
+    other = await _call(
+        client,
+        {
+            "type": "levoit_esphome/groups/save",
+            "group": {
+                "name": "Another room",
+                "kind": "automation",
+                "members": ["fan.living"],
+                "humidifiers": [humidifier],
+            },
+        },
+    )
+    assert other["error"]["code"] == "members"
+    updated = await _save(client, id=group["id"], members=["fan.bedroom"])
+    assert updated["humidifiers"] == [humidifier, superior]
+
+
+@pytest.mark.usefixtures("patch_sources")
+async def test_automation_accepts_a_single_member_only_in_its_own_tab(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    calls = await _fake_fans(hass)
+    _purifiers(hass)
+    humidifier = _humidifier(hass, "LV600S", "de:ad:be:ef:00:04", "lv600s")
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+    for data in (
+        {"members": ["fan.bedroom"]},
+        {"members": MEMBERS, "humidifiers": [humidifier]},
+        {"kind": "automation", "members": [], "humidifiers": []},
+    ):
+        result = await _call(
+            client,
+            {
+                "type": "levoit_esphome/groups/save",
+                "group": {"name": "Invalid", **data},
+            },
+        )
+        assert result["error"]["code"] == "members"
+
+    humidity_only = await _save(
+        client, name="Humidity", kind="automation", humidifiers=[humidifier]
+    )
+    purifier_only = await _save(
+        client, name="Air quality", kind="automation", members=["fan.bedroom"]
+    )
+    await _settle(hass)
+    assert humidity_only["enabled"] is False
+    assert humidity_only["members"] == []
+    assert purifier_only["members"] == ["fan.bedroom"]
+    assert all(entity_id == "fan.bedroom" for _, entity_id, _ in calls)
+
+
+@pytest.mark.usefixtures("patch_sources")
+@pytest.mark.parametrize(("model", "speeds"), [("LV600S", 9), ("SUPERIOR6000S", 3)])
+async def test_humidity_control_uses_reference_stages_and_hysteresis(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, model: str, speeds: int
+) -> None:
+    """A humidity-only automation runs independently of purifier group control."""
+    calls = await _fake_fans(hass)
+    fan = _humidifier(hass, model, "de:ad:be:ef:00:04", "mist")
+    hass.states.async_set(fan, "off", {"percentage_step": 100 / speeds})
+    attrs = {"device_class": "humidity", "unit_of_measurement": "%"}
+    sensor = "sensor.room_humidity"
+    hass.states.async_set(sensor, "40", attrs)
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+    settings = {"enabled": True, "sensor": sensor, "target": 58}
+    group = await _save(client, kind="automation", humidifiers=[fan], humidity_control=settings)
+    await _settle(hass)
+    assert group["enabled"] is False  # purifier control is separate
+    assert group["humidity_control"]["sensors"] == [sensor]  # legacy single-sensor setting
+    assert group["state"]["humidity"] == [
+        {
+            "entity_id": fan,
+            "sensor": sensor,
+            "sensors": [{"entity_id": sensor, "value": 40}],
+            "value": 40,
+            "target": 58,
+        }
+    ]
+    assert calls == [("turn_on", fan, {"percentage": 100})]
+
+    for value in (52, 57, 58):
+        hass.states.async_set(sensor, str(value), attrs)
+        await _settle(hass)
+    assert calls[1:] == [
+        ("turn_on", fan, {"percentage": 100 * ((speeds + 1) // 2) // speeds}),
+        ("turn_on", fan, {"percentage": 100 // speeds}),
+        ("turn_off", fan, {}),
+    ]
+
+    calls.clear()
+    hass.states.async_set("sensor.mist_humidity", "30", attrs)
+    hass.states.async_set(sensor, "57", attrs)
+    await _settle(hass)
+    assert not calls  # ignore the built-in reading and wait for the start threshold
+    hass.states.async_set(sensor, "56", attrs)
+    await _settle(hass)
+    assert calls == [("turn_on", fan, {"percentage": 100 // speeds})]
+    hass.states.async_set(sensor, "unavailable", attrs)
+    await _settle(hass)
+    assert calls[-1] == ("turn_off", fan, {})
+
+
+@pytest.mark.usefixtures("patch_sources")
+async def test_humidity_control_waits_for_tank_and_holds_at_target(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, freezer: FrozenDateTimeFactory
+) -> None:
+    calls = await _fake_fans(hass)
+    mac = "de:ad:be:ef:00:04"
+    fan = _humidifier(hass, "LV600S", mac, "mist")
+    water = "binary_sensor.mist_water_empty"
+    connection = "binary_sensor.mist_mcu_connection"
+    humidity = "sensor.mist_humidity"
+    _add_entities(hass, mac, {water: "Water Tank Empty", connection: "MCU Connection"})
+    hass.states.async_set(water, "on")
+    hass.states.async_set(connection, "off")
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+    await _save(
+        client,
+        kind="automation",
+        humidifiers=[fan],
+        humidity_control={"enabled": True, "target": 58, "stop_minutes": 2},
+    )
+    await _settle(hass)
+    assert not calls
+    hass.states.async_set(water, "off")
+    await _settle(hass)
+    assert not calls
+    hass.states.async_set(connection, "on")
+    await _settle(hass)
+    assert calls == [("turn_on", fan, {"percentage": 100})]
+
+    hass.states.async_set(humidity, "58")
+    await _settle(hass)
+    assert calls[-1] == ("turn_on", fan, {"percentage": 11})
+    await _later(hass, freezer, 1)
+    assert len(calls) == 2
+    hass.states.async_set(humidity, "57")  # falling below target restarts the delay
+    await _settle(hass)
+    hass.states.async_set(humidity, "58")
+    await _settle(hass)
+    await _later(hass, freezer, 1)
+    assert len(calls) == 2
+    await _later(hass, freezer, 1)
+    assert calls[-1] == ("turn_off", fan, {})
+
+    hass.states.async_set(humidity, "45")
+    await _settle(hass)
+    assert calls[-1] == ("turn_on", fan, {"percentage": 100})
+    hass.states.async_set(fan, "off", hass.states.get(fan).attributes, context=Context())
+    await _settle(hass)
+    assert hass.states.get(fan).state == "off"
+    await _later(hass, freezer, 30)
+    assert hass.states.get(fan).state == "on"
+
+
+@pytest.mark.usefixtures("patch_sources")
+async def test_humidity_combines_sensors_and_maps_each_member(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    calls = await _fake_fans(hass)
+    first = _humidifier(hass, "LV600S", "de:ad:be:ef:00:04", "mist")
+    second = _humidifier(hass, "SUPERIOR6000S", "de:ad:be:ef:00:05", "superior")
+    attrs = {"device_class": "humidity", "unit_of_measurement": "%"}
+    sensors = ["sensor.room_humidity", "sensor.hall_humidity"]
+    hass.states.async_set(sensors[0], "40", attrs)
+    hass.states.async_set(sensors[1], "70", attrs)
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+    options = {
+        "enabled": True,
+        "sensors": sensors,
+        "target": 60,
+        "combine": "avg",
+        "member_mist": {first: [1, 2, 3], second: [1, 3, 2]},
+    }
+    config = {"kind": "automation", "humidifiers": [first, second], "humidity_control": options}
+    group = await _save(client, **config)
+    await _settle(hass)
+    assert [(r["value"], r["target"]) for r in group["state"]["humidity"]] == [(55, 60)] * 2
+    assert calls == [
+        ("turn_on", first, {"percentage": 55}),
+        ("turn_on", second, {"percentage": 100}),
+    ]
+    assert hass.states.get("number.mist_target").state == "58"
+
+    hass.states.async_set(sensors[1], "unavailable", attrs)
+    await _settle(hass)
+    assert calls[-2:] == [
+        ("turn_on", first, {"percentage": 100}),
+        ("turn_on", second, {"percentage": 55}),
+    ]
+    hass.states.async_set(sensors[1], "70", attrs)
+    await _settle(hass)
+    options["combine"] = "max"
+    await _save(client, id=group["id"], **config)
+    await _settle(hass)
+    assert calls[-2:] == [("turn_off", first, {}), ("turn_off", second, {})]
+
+    options.update(sensors=[], target=None, enabled=False)
+    fallback = await _save(client, id=group["id"], **config)
+    assert [(r["sensor"], r["target"]) for r in fallback["state"]["humidity"]] == [
+        ("sensor.mist_humidity", 55),
+        ("sensor.superior_humidity", 55),
+    ]
+
+
+@pytest.mark.usefixtures("patch_sources")
+async def test_humidity_off_band_uses_the_automation_target(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    calls = await _fake_fans(hass)
+    fan = _humidifier(hass, "LV600S", "de:ad:be:ef:00:04", "mist")
+    sensor = "sensor.mist_humidity"
+    hass.states.async_set("number.mist_target", "80")
+    hass.states.async_set(sensor, "49")
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+    config = {
+        "kind": "automation",
+        "humidifiers": [fan],
+        "humidity_control": {"enabled": True, "target": 60, "member_mist": {fan: [0, 2, 3]}},
+    }
+    group = await _save(client, **config)
+    await _settle(hass)
+    assert group["state"]["humidity"][0]["target"] == 60
+    assert calls == [("turn_on", fan, {"percentage": 100})]
+
+    hass.states.async_set(sensor, "57")
+    await _settle(hass)
+    assert calls[-1] == ("turn_off", fan, {})
+    msg = await _call(client, {"type": "levoit_esphome/groups/preview", "group": config})
+    (reading,) = msg["result"]["humidity"]
+    assert reading["target"] == 60 and reading["mist"] == 0 and reading["status"] == "off_band"
+    hass.states.async_set("number.mist_target", "40")
+    await _settle(hass)
+    assert len(calls) == 2
+
+    hass.states.async_set(sensor, "54")
+    await _settle(hass)
+    assert calls[-1] == ("turn_on", fan, {"percentage": 55})
+    assert hass.states.get("number.mist_target").state == "40"
+
+
+@pytest.mark.usefixtures("patch_sources")
+async def test_humidity_manual_mode_and_preview(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    """The unsaved preview and the saved controller agree on manual mode and safety."""
+    calls = await _fake_fans(hass)
+    mac = "de:ad:be:ef:00:04"
+    fan = _humidifier(hass, "LV600S", mac, "mist")
+    water = "binary_sensor.mist_water_empty"
+    _add_entities(hass, mac, {water: "Water Tank Empty"})
+    hass.states.async_set(water, "on")
+    hass.states.async_set("sensor.mist_humidity", "unavailable")
+    await _setup(hass)
+    client = await hass_ws_client(hass)
+    manual = {"enabled": True, "mode": "manual", "manual_level": 2}
+    config = {"kind": "automation", "humidifiers": [fan], "humidity_control": manual}
+
+    async def preview() -> dict[str, Any]:
+        msg = await _call(client, {"type": "levoit_esphome/groups/preview", "group": config})
+        assert msg["success"], msg
+        (humidity,) = msg["result"]["humidity"]
+        return humidity
+
+    assert (await preview())["status"] == "blocked"
+    hass.states.async_set(water, "off")
+    reading = await preview()
+    assert reading["mist"] == 2 and reading["value"] is None
+    assert not calls
+    group = await _save(client, **config)
+    await _settle(hass)
+    assert group["humidity_control"]["mode"] == "manual"
+    assert calls == [("turn_on", fan, {"percentage": 55})]
+    hass.states.async_set("sensor.mist_humidity", "61")
+    await _settle(hass)
+    assert len(calls) == 1  # the selected manual stage stays in effect
+
+    config["humidity_control"] = {"enabled": True, "mode": "auto"}
+    reading = await preview()
+    assert reading["mist"] == 0 and reading["status"] == "at_target"
+    assert len(calls) == 1  # preview did not turn off the real fan
+    await _save(client, id=group["id"], **config)
+    await _settle(hass)
+    assert calls[-1] == ("turn_off", fan, {})
+
+
+@pytest.mark.usefixtures("patch_sources")
+async def test_existing_groups_are_copied_once_and_keep_the_original_controller(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_storage: dict[str, Any],
+) -> None:
+    calls = await _fake_fans(hass)
+    _purifiers(hass)
+    hass_storage[STORAGE_KEY] = {
+        "version": 1,
+        "key": STORAGE_KEY,
+        "data": {
+            "groups": [
+                {
+                    "id": "legacy",
+                    "name": "Original",
+                    "members": MEMBERS,
+                    "mode": "manual",
+                    "manual_level": 2,
+                    "hold_min": 7,
+                }
+            ],
+        },
+    }
+    entry = await _setup(hass)
+    await _settle(hass)
+    client = await hass_ws_client(hass)
+    listing = (await _call(client, {"type": "levoit_esphome/groups/list"}))["result"]
+    (original,) = listing["groups"]
+    (copy,) = listing["automations"]
+    assert original["id"] == copy["source_group_id"] == "legacy"
+    assert original["enabled"] and not copy["enabled"]
+    assert copy["id"] != original["id"]
+    for key in ("members", "name", "mode", "manual_level", "hold_min", "thresholds"):
+        assert copy[key] == original[key]
+    stored = hass_storage[STORAGE_KEY]["data"]
+    assert [g["id"] for g in stored["groups"]] == [original["id"]]
+    assert [g["id"] for g in stored["automations"]] == [copy["id"]]
+    assert stored["automations_initialized"]
+    assert calls and {payload["percentage"] for _, _, payload in calls} == {50, 66}
+
+    blocked = await _call(
+        client,
+        {
+            "type": "levoit_esphome/groups/save",
+            "group": {
+                "id": copy["id"],
+                "name": copy["name"],
+                "members": MEMBERS,
+                "enabled": True,
+            },
+        },
+    )
+    assert blocked["error"]["code"] == "members"
+    assert "Original" in blocked["error"]["message"]
+    await _save(client, id=original["id"], name=original["name"], members=MEMBERS, enabled=False)
+    updated = await _save(
+        client,
+        id=copy["id"],
+        name="Edited copy",
+        members=MEMBERS,
+        enabled=True,
+        source_group_id="ignored",
+    )
+    assert updated["source_group_id"] == "legacy"
+    assert updated["enabled"] is True
+    manager = entry.runtime_data.groups
+    manager._copy_purifier_groups()
+    assert len(manager.groups) == 2
+    assert manager.groups[copy["id"]].name == "Edited copy"
+    assert manager.groups["legacy"].name == "Original"

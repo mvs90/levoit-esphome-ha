@@ -1,3 +1,5 @@
+import { interpolate, language, translate } from "./localize.js";
+
 // Levoit ESPHome sidebar panel: every device with versions, channel, filter,
 // compile and upload. Plain web component, no build step; data comes from the
 // integration's WebSocket commands (levoit_esphome/*), admins only.
@@ -99,6 +101,9 @@ const ICONS = {
   memory:
     "M15,9H9V15H15M13,13H11V11H13M21,11V9H19V7A2,2 0 0,0 17,5H15V3H13V5H11V3H9V5H7A2,2 0 0,0 5,7V9H3V11H5V13H3V15H5V17A2,2 0 0,0 7,19H9V21H11V19H13V21H15V19H17A2,2 0 0,0 19,17V15H21V13H19V11M17,17H7V7H17Z",
   filter: "M14,12V19.88C14.04,20.18 13.94,20.5 13.71,20.71C13.32,21.1 12.69,21.1 12.3,20.71L10.29,18.7C10.06,18.47 9.96,18.16 10,17.87V12H9.97L4.21,4.62C3.87,4.19 3.95,3.56 4.38,3.22C4.57,3.08 4.78,3 5,3H19C19.22,3 19.43,3.08 19.62,3.22C20.05,3.56 20.13,4.19 19.79,4.62L14.03,12H14Z",
+  water: "M12 2C9 6 5 10 5 15a7 7 0 0 0 14 0c0-5-4-9-7-13Z",
+  waterEmpty: "M12 2C9 6 5 10 5 15a7 7 0 0 0 14 0c0-5-4-9-7-13Zm0 3.5c2.7 3.5 5 6.3 5 9.5a5 5 0 0 1-10 0c0-3.2 2.3-6 5-9.5ZM9 14h6v2H9Z",
+  tankOut: "M12 1l4 4-1.4 1.4L13 4.8V10h-2V4.8L9.4 6.4 8 5ZM5 11h2v9h10v-9h2v9a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2Z",
 };
 
 // Small outline drawings per purifier family for the overview (48 x 48, drawn
@@ -169,6 +174,7 @@ const timerLeftMinutes = (st) => {
   const value = parseFloat(st.state);
   if (unit === "h") return Number.isFinite(value) ? value * 60 : 0;
   if (unit === "min") return Number.isFinite(value) ? value : 0;
+  if (unit === "s") return Number.isFinite(value) ? value / 60 : 0;
   return parseDuration(st.state) / 60;
 };
 
@@ -178,8 +184,8 @@ const formatMinutes = (minutes) => {
   return m % 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m / 60} h`;
 };
 
-const formatNumber = (value) =>
-  Number.isInteger(value) ? String(value) : String(Math.round(value * 10) / 10);
+
+const TIMER_PRESETS = [30, 60, 120, 240, 480, 720];
 
 // Device and group page history: Home Assistant's statistics (the sensors
 // have a state_class), 5-minute means up to a day, hourly means beyond.
@@ -203,17 +209,38 @@ const HISTORY_REFRESH_MS = 5 * 60e3;
 const HISTORY_SERIES = [
   { key: "sensor.pm25", title: "PM2.5", color: "pm", axis: "left", area: true },
   { key: "sensor.current_cadr", title: "CADR", color: "cadr", axis: "right" },
-  // humidifiers
-  { key: "sensor.humidity", title: "Humidity", color: "pm", axis: "left", area: true },
 ];
 // a group's page: its combined PM values on one left axis, its total CADR on
 // the right, and its level as the band (keys of the group's entities)
+const HUMIDIFIER_HISTORY_SERIES = [
+  { key: "sensor.humidity", title: "Humidity", color: "pm", axis: "left", area: true },
+  { key: "sensor.temperature", title: "Temperature", color: "pm1", axis: "left", decimals: 1 },
+  { key: "sensor.mist_level", title: "Mist level", color: "pm10", axis: "left" },
+  { key: "number.warm_level", title: "Warm mist setting", color: "cadr", axis: "left" },
+];
+
 const GROUP_HISTORY_SERIES = [
   { key: "pm1", title: "PM1", color: "pm1", axis: "left" },
   { key: "pm25", title: "PM2.5", color: "pm", axis: "left", area: true },
   { key: "pm10", title: "PM10", color: "pm10", axis: "left" },
   { key: "cadr", title: "CADR", color: "cadr", axis: "right" },
 ];
+
+// Recorder history uses Unix seconds and includes the state at the start of the range.
+// Keep unavailable states to break the line, and extend the last known value to the end.
+const stateHistory = (rows, start, end) => {
+  const points = [];
+  for (const row of rows) {
+    const time = (row.lc ?? row.lu) * 1000;
+    if (!Number.isFinite(time) || time > end) continue;
+    const value = Number(row.s);
+    const point = [Math.max(start, time), row.s && Number.isFinite(value) ? value : null];
+    if (points.at(-1)?.[0] === point[0]) points[points.length - 1] = point;
+    else points.push(point);
+  }
+  if (points.length && points.at(-1)[0] < end) points.push([end, points.at(-1)[1]]);
+  return points;
+};
 
 // the purifiers' air quality level, 1 (very good) to 4 (poor)
 const AQI_WORDS = { 1: "Very good", 2: "Good", 3: "Moderate", 4: "Poor" };
@@ -235,6 +262,7 @@ const GROUP_DEFAULTS = {
   area_id: null,
   enabled: true,
   members: [],
+  humidifiers: [],
   sensors: [],
   removed_sensors: [],
   combine: { pm1: "max", pm25: "max", pm10: "max", aqi: "max" },
@@ -249,6 +277,14 @@ const GROUP_DEFAULTS = {
   member_speeds: {},
 };
 const GROUP_LEVELS = [1, 2, 3, 4];
+const HUMIDITY_LEVELS = [1, 2, 3];
+const HUMIDITY_MIST_STEPS = [0, ...HUMIDITY_LEVELS];
+const HUMIDITY_BANDS = ["Near the target", "Below the target", "Far below the target"];
+const HUMIDITY_CONTROL_DEFAULTS = {
+  enabled: false, mode: "auto", manual_level: 1, sensors: [], combine: "min", target: 55,
+  start_below: 2, medium_below: 5, high_below: 10, member_mist: {},
+  low_mist: 1, medium_mist: 2, high_mist: 3, stop_minutes: 0, turn_on: true,
+};
 const SENSOR_TYPES = ["pm1", "pm25", "pm10", "aqi"];
 // the PM types have thresholds (where levels 2-4 start); the AQI level is the level
 const THRESHOLD_TYPES = ["pm1", "pm25", "pm10"];
@@ -270,6 +306,7 @@ const COMBINE_WORDS = { max: "highest", avg: "average", median: "median", min: "
 const TH_MAX = 500;
 const thFrac = (v) => Math.sqrt(Math.min(TH_MAX, Math.max(0, v)) / TH_MAX);
 const thValue = (u) => Math.round(TH_MAX * u * u);
+const sliderPosition = (fraction) => `calc(10px + (100% - 20px) * ${fraction})`;
 // a member's steps, slowest first (as groups_logic.member_ladder)
 const memberLadder = (p) => [
   "off",
@@ -421,13 +458,30 @@ class LevoitEsphomePanel extends HTMLElement {
         const v = this._thAt(type, Number(i), Number(th.value) / 1000)[Number(i)];
         const label = th.parentElement?.querySelector(`[data-th-label="${i}"]`);
         if (label) {
-          label.textContent = formatNumber(v);
+          label.textContent = this._formatNumber(v);
           label.style.left = `calc(10px + (100% - 20px) * ${thFrac(v).toFixed(4)})`;
         }
+      }
+      const humidity = ev.target?.closest?.("input[data-humidity-point]");
+      if (humidity && this._edit?.draft) {
+        const value = Number(humidity.value);
+        this._showHumidityPoints(humidity, this._humidityAt(Number(humidity.dataset.humidityPoint), value));
       }
     });
     // an overview card is a link: Enter or Space opens the device
     this.shadowRoot.addEventListener("keydown", (ev) => {
+      const humidity = ev.target?.closest?.("input[data-humidity-point]");
+      const adjustment = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1, PageUp: 5, PageDown: -5 }[ev.key];
+      if (humidity && (adjustment !== undefined || ev.key === "Home" || ev.key === "End")) {
+        ev.preventDefault();
+        const index = Number(humidity.dataset.humidityPoint);
+        const current = this._humidityPoints(this._edit.draft.humidity_control)[index];
+        const value = adjustment === undefined ? (ev.key === "Home" ? 0 : 100) : current + adjustment;
+        const settings = this._humidityAt(index, value);
+        this._showHumidityPoints(humidity, settings);
+        this._setDraft("humidity_control", settings);
+        return;
+      }
       // Enter in a wizard field: the next step
       if (ev.key === "Enter" && this._add && ev.target?.closest?.("input[data-wz]")) {
         ev.preventDefault();
@@ -466,9 +520,32 @@ class LevoitEsphomePanel extends HTMLElement {
     this.shadowRoot.addEventListener("pointercancel", release, true);
   }
 
+  _t(message, params) {
+    return translate(this._hass, message, params);
+  }
+
+  _text(message, params) {
+    return esc(this._t(message, params));
+  }
+
+  // Only pass markup built here, with dynamic values escaped before insertion.
+  _markup(message, markup) {
+    return interpolate(this._text(message), markup);
+  }
+
+  _formatNumber(value) {
+    return value.toLocaleString(language(this._hass), { maximumFractionDigits: 1, useGrouping: false });
+  }
+
   set hass(hass) {
+    const languageChanged = language(this._hass) !== language(hass);
     const first = !this._hass;
+    const previousStates = this._hass?.states;
     this._hass = hass;
+    if (this._view === "group" && this._edit?.draft?.humidifiers?.length &&
+        this._humidityEntities(this._edit.draft).some((id) => previousStates?.[id] !== hass.states?.[id])) {
+      this._schedulePreview();
+    }
     if (!this._unsub && !this._subscribing) this._subscribe();
     if (!this._groupsUnsub && !this._groupsSubscribing) this._subscribeGroups();
     if (this._pageName && !this._page && !this._pageLoading && !this._pageError) this._loadPage();
@@ -482,16 +559,20 @@ class LevoitEsphomePanel extends HTMLElement {
     )
       this._loadHistory();
     // the device page shows live states: render when one of its entities changed
-    if (first || this._pageStatesChanged()) this._render();
+    if (first || languageChanged || this._pageStatesChanged()) this._render();
   }
 
   // Routes under the panel: "" the device overview, "/config" updates and
   // configs, "/device/<name>" a device's page ("/<name>" from 0.6.x too),
   // "/groups" the groups, "/groups/<id>" a group's page, "/groups/<id>/edit"
-  // and "/groups/new[/<area_id>]" the editor, "/add[/<name>]" Add device.
+  // and "/groups/new[/<area_id>]" the editor. "/automations" uses the same
+  // routes for the separate automation groups; "/add[/<name>]" is Add device.
   set route(route) {
     this._route = route;
     const parts = (route?.path || "").split("/").filter(Boolean).map(decodeURIComponent);
+    const automation = parts[0] === "automations";
+    const switchedGroupTab = Boolean(this._automation) !== automation;
+    this._automation = automation;
     let name = null;
     let groupKey = null;
     let detailId = null;
@@ -500,7 +581,7 @@ class LevoitEsphomePanel extends HTMLElement {
     else if (parts[0] === "add") {
       this._view = "add";
       addFor = parts[1] || null;
-    } else if (parts[0] === "groups") {
+    } else if (parts[0] === "groups" || automation) {
       const rest = parts.slice(1);
       if (!rest.length) this._view = "groups";
       else if (rest[0] === "new") groupKey = rest.join("/");
@@ -511,16 +592,18 @@ class LevoitEsphomePanel extends HTMLElement {
     } else if (parts[0] === "device" && parts[1]) name = parts[1];
     else if (parts[0]) name = parts[0];
     if (name) this._view = "device";
-    else if (!["config", "groups", "add"].includes(parts[0])) this._view = "overview";
+    else if (!["config", "groups", "automations", "add"].includes(parts[0])) this._view = "overview";
     if (addFor === undefined) this._add = null; // left the wizard: the next one starts afresh
     else if (!this._add || this._add.forName !== addFor) this._startAdd(addFor);
-    if (groupKey !== this._groupKey) {
+    if (groupKey !== this._groupKey || switchedGroupTab) {
       this._groupKey = groupKey;
       this._edit = null;
     }
-    if (detailId !== this._detailId) {
+    if (detailId !== this._detailId || switchedGroupTab) {
       this._detailId = detailId;
       this._history = null;
+      this._historyRequest = null;
+      this._historyLoading = false;
       this._historyError = null;
       this._hoverT = null;
     }
@@ -530,6 +613,8 @@ class LevoitEsphomePanel extends HTMLElement {
       this._pageError = null;
       this._seen = {};
       this._history = null;
+      this._historyRequest = null;
+      this._historyLoading = false;
       this._historyError = null;
       this._hoverT = null;
       if (name && this._hass) this._loadPage();
@@ -568,10 +653,17 @@ class LevoitEsphomePanel extends HTMLElement {
       const g = this._detailGroup();
       if (!g) return [];
       const cadr = (g.members || []).map((m) => this._purifier(m)?.cadr).filter(Boolean);
-      return [...g.members, ...g.sensors.map((s) => s.entity_id), ...Object.values(g.entities || {}), ...cadr];
+      return [
+        ...g.members, ...g.sensors.map((s) => s.entity_id), ...Object.values(g.entities || {}),
+        ...cadr, ...this._humidityEntities(g),
+      ];
     }
     if (this._view === "group" && this._edit?.draft && this._groups)
-      return [...this._edit.draft.members, ...this._draftSensors().map((s) => s.entity_id)];
+      return [
+        ...this._edit.draft.members,
+        ...this._draftSensors().map((s) => s.entity_id),
+        ...this._humidityEntities(this._edit.draft),
+      ];
     return [];
   }
 
@@ -653,7 +745,7 @@ class LevoitEsphomePanel extends HTMLElement {
 
   _device(name) {
     return (
-      this._data?.devices.find((d) => d.name === name) ||
+      this._data?.devices?.find((d) => d.name === name) ||
       (this._data?.pending || []).find((p) => p.name === name)
     );
   }
@@ -760,9 +852,22 @@ class LevoitEsphomePanel extends HTMLElement {
       case "ed-set":
         if (this._edit?.draft) this._setDraft(target.dataset.field, parseValue(target.dataset.value));
         break;
-      case "ed-add-toggle":
-        this._edit.addOpen = !this._edit.addOpen;
+      case "ed-add-toggle": {
+        const picker = target.dataset.type || true;
+        this._edit.addOpen = this._edit.addOpen === picker ? false : picker;
         this._render();
+        break;
+      }
+      case "ed-humidity-sensor": {
+        const { entity, remove } = target.dataset;
+        const sensors = this._draftHumiditySensors();
+        this._edit.addOpen = false;
+        this._setDraft("humidity_control.sensors", remove === undefined
+          ? [...new Set([...sensors, entity])] : sensors.filter((id) => id !== entity));
+        break;
+      }
+      case "ed-humidity-point":
+        target.closest(".section")?.querySelector(`input[data-humidity-point="${target.dataset.point}"]`)?.focus();
         break;
       case "ed-add-sensor": {
         const d = this._edit.draft;
@@ -861,6 +966,13 @@ class LevoitEsphomePanel extends HTMLElement {
   }
 
   async _callService(domain, service, entityId, args) {
+    const device = this._view === "device" ? this._page
+      : this._data?.devices?.find((d) => Object.values(d.controls || {}).includes(entityId));
+    const issue = this._mcuIssue(device);
+    if (issue) {
+      this._toast(issue);
+      return;
+    }
     try {
       await this._hass.callService(domain, service, { entity_id: entityId, ...args });
     } catch (err) {
@@ -868,13 +980,14 @@ class LevoitEsphomePanel extends HTMLElement {
     }
   }
 
+
   async _check() {
     this._checking = true;
     this._render();
     try {
       await this._hass.callWS({ type: "levoit_esphome/check" });
     } catch (err) {
-      this._toast(`Check failed: ${err.message || err}`);
+      this._toast(this._t("Check failed: {reason}", { reason: err.message || err }));
     } finally {
       this._checking = false;
       this._render();
@@ -890,9 +1003,12 @@ class LevoitEsphomePanel extends HTMLElement {
     if (!due.length || this._updatingAll) return;
     if (
       !confirm(
-        `Compile and upload ${due.length} device${due.length === 1 ? "" : "s"} over the air, one after the other?\n\n` +
+        this._t(due.length === 1
+          ? "Compile and upload {count} device over the air, one after the other?"
+          : "Compile and upload {count} devices over the air, one after the other?",
+        { count: due.length }) + "\n\n" +
           due.map((d) => `• ${d.title}`).join("\n") +
-          "\n\nTemplate configs are refreshed from the newest builder file first.",
+          "\n\n" + this._t("Template configs are refreshed from the newest builder file first."),
       )
     )
       return;
@@ -913,9 +1029,9 @@ class LevoitEsphomePanel extends HTMLElement {
       upload &&
       ask &&
       !confirm(
-        `Compile ${device.title} in the ESPHome Device Builder and upload it over the air?` +
+        this._t("Compile {device} in the ESPHome Device Builder and upload it over the air?", { device: device.title }) +
           (device.config_kind && device.config_kind !== "custom"
-            ? "\n\nIts template config is refreshed from the newest builder file first."
+            ? "\n\n" + this._t("Its template config is refreshed from the newest builder file first.")
             : ""),
       )
     )
@@ -924,7 +1040,7 @@ class LevoitEsphomePanel extends HTMLElement {
     this._render();
     try {
       await this._hass.callWS({ type: "levoit_esphome/build", name, upload });
-      this._toast(upload ? `${device.title}: compiled and uploaded` : `${device.title}: compiled`);
+      this._toast(upload ? this._t("{device}: compiled and uploaded", { device: device.title }) : this._t("{device}: compiled", { device: device.title }));
     } catch (err) {
       this._toast(`${device.title}: ${err.message || err}`);
     } finally {
@@ -939,8 +1055,10 @@ class LevoitEsphomePanel extends HTMLElement {
       if (t.matches?.("input[data-member]")) {
         const d = this._edit.draft;
         const entity = t.dataset.member;
+        const field = t.dataset.humidifier !== undefined ? "humidifiers" : "members";
+        const members = d[field] || [];
         t.blur();
-        this._setDraft("members", t.checked ? [...d.members, entity] : d.members.filter((m) => m !== entity));
+        this._setDraft(field, t.checked ? [...new Set([...members, entity])] : members.filter((m) => m !== entity));
         return;
       }
       if (t.matches?.("select[data-member-lo], select[data-member-hi]")) {
@@ -959,6 +1077,27 @@ class LevoitEsphomePanel extends HTMLElement {
       if (t.matches?.("input[data-th]")) {
         const [type, i] = t.dataset.th.split(".");
         this._setDraft(`thresholds.${type}`, this._thAt(type, Number(i), Number(t.value) / 1000));
+        return;
+      }
+      if (t.matches?.("input[data-humidity-point]")) {
+        const value = Number(t.value);
+        const settings = this._humidityAt(Number(t.dataset.humidityPoint), value);
+        this._showHumidityPoints(t, settings);
+        this._setDraft("humidity_control", settings);
+        return;
+      }
+      if (t.matches?.("select[data-humidifier-mist]")) {
+        const member = t.dataset.humidifierMist;
+        const levels = this._humidityMistRange(member, t.dataset.limit, Number(t.value));
+        t.blur();
+        this._setDraft("humidity_control.member_mist", { ...this._edit.draft.humidity_control.member_mist, [member]: levels });
+        return;
+      }
+      if (t.matches?.("select[data-humidity-combine]")) {
+        const settings = this._edit.draft.humidity_control;
+        const sensors = this._draftHumiditySensors();
+        t.blur();
+        this._setDraft("humidity_control", { ...settings, sensors, combine: t.value });
         return;
       }
       if (t.matches?.("select[data-combine]")) {
@@ -1020,8 +1159,8 @@ class LevoitEsphomePanel extends HTMLElement {
     if (
       device.configuration &&
       !confirm(
-        `Switch ${device.title} to ${CHANNEL_LABELS[channel]}?\n\n` +
-          `This sets ref: ${channel} in ${device.configuration}; the next update builds from it.`,
+        this._t("Switch {device} to {channel}?", { device: device.title, channel: this._t(CHANNEL_LABELS[channel]) }) + "\n\n" +
+          this._t("This sets ref: {channel} in {configuration}; the next update builds from it.", { channel, configuration: device.configuration }),
       )
     ) {
       select.value = device.channel;
@@ -1048,7 +1187,7 @@ class LevoitEsphomePanel extends HTMLElement {
   _time(iso) {
     if (!iso) return "";
     const date = new Date(iso);
-    const lang = this._hass?.locale?.language || this._hass?.language;
+    const lang = language(this._hass);
     const sameDay = date.toDateString() === new Date().toDateString();
     return sameDay
       ? date.toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" })
@@ -1062,16 +1201,16 @@ class LevoitEsphomePanel extends HTMLElement {
 
   _status(d) {
     if (d.building) return this._buildChip(d);
-    if (d.online === false) return `<span class="chip">Offline</span>`;
-    if (!d.configuration) return `<span class="chip">No config</span>`;
-    if (d.update_available) return `<span class="chip warning">Update available</span>`;
-    if (d.installed && d.latest) return `<span class="chip success">Up to date</span>`;
-    return `<span class="chip">Unknown</span>`;
+    if (d.online === false) return `<span class="chip">${this._text("Offline")}</span>`;
+    if (!d.configuration) return `<span class="chip">${this._text("No config")}</span>`;
+    if (d.update_available) return `<span class="chip warning">${this._text("Update available")}</span>`;
+    if (d.installed && d.latest) return `<span class="chip success">${this._text("Up to date")}</span>`;
+    return `<span class="chip">${this._text("Unknown")}</span>`;
   }
 
   _lastBuild(d) {
     const logLink = d.has_build_log
-      ? ` · <a href="#" data-action="log" data-name="${esc(d.name)}">Log</a>`
+      ? ` · <a href="#" data-action="log" data-name="${esc(d.name)}">${this._text("Log")}</a>`
       : "";
     const last = d.last_build;
     if (d.building) return logLink ? `<div class="sub">${logLink.slice(3)}</div>` : "";
@@ -1083,13 +1222,11 @@ class LevoitEsphomePanel extends HTMLElement {
       const sizes = result?.detail ? ` · ${esc(result.detail)}` : "";
       // what the integration did after the build, e.g. the OTA migration
       const note = last.note ? ` · ${esc(last.note)}` : "";
-      return `<div class="sub ok">${last.upload ? "Uploaded" : "Compiled"} ${when}${sizes}${note}${logLink}</div>`;
+      return `<div class="sub ok">${last.upload ? this._t("Uploaded") : this._t("Compiled")} ${when}${sizes}${note}${logLink}</div>`;
     }
-    const what = last.upload ? "Compile and upload" : "Compile";
+    const what = last.upload ? this._t("Compile and upload") : this._t("Compile");
     const note = last.note ? ` · ${esc(last.note)}` : "";
-    return `<div class="sub bad" title="${esc(last.error)}">${what} failed ${when}${logLink}: ${esc(
-      last.error,
-    )}${note}</div>`;
+    return `<div class="sub bad" title="${esc(last.error)}">${this._text("{action} failed {time}", { action: what, time: this._time(last.at) })}${logLink}: ${esc(last.error)}${note}</div>`;
   }
 
   // --- build steps ---------------------------------------------------------------
@@ -1122,12 +1259,12 @@ class LevoitEsphomePanel extends HTMLElement {
     const step = this._runningStep(d);
     if (!step)
       return `<span class="chip info"><span class="spinner"></span>${
-        BUILD_STEP_LABELS[d.build_step] || "Building…"
+        this._text(BUILD_STEP_LABELS[d.build_step] || "Building…")
       }</span>`;
     const count = this._stepCount(step);
     const bar = this._bar(this._stepFraction(step));
     const detail = step.detail ? `<div class="sub mono">${esc(step.detail)}</div>` : "";
-    return `<span class="chip info"><span class="spinner"></span>${esc(STEP_LABELS[step.key] || step.key)}${
+    return `<span class="chip info"><span class="spinner"></span>${this._text(STEP_LABELS[step.key] || step.key)}${
       count ? ` ${count}` : ""
     }</span>${bar}${detail}`;
   }
@@ -1148,9 +1285,7 @@ class LevoitEsphomePanel extends HTMLElement {
         const count = step.state === "running" ? this._stepCount(step) : "";
         const bar = step.state === "running" ? this._bar(this._stepFraction(step)) : "";
         const detail = [count, step.detail ? esc(step.detail) : ""].filter(Boolean).join(" · ");
-        return `<li class="${step.state}"><span class="st">${mark}</span><span class="sn">${esc(
-          STEP_LABELS[step.key] || step.key,
-        )}</span><span class="sd">${bar}${detail ? `<span class="sd-text">${detail}</span>` : ""}</span></li>`;
+        return `<li class="${step.state}"><span class="st">${mark}</span><span class="sn">${this._text(STEP_LABELS[step.key] || step.key)}</span><span class="sd">${bar}${detail ? `<span class="sd-text">${detail}</span>` : ""}</span></li>`;
       })
       .join("")}</ol>`;
   }
@@ -1158,19 +1293,19 @@ class LevoitEsphomePanel extends HTMLElement {
   _channel(d) {
     const busy = this._busy.has(d.name) || d.building;
     if (d.can_set_channel && (d.channel === "stable" || d.channel === "main" || !d.configuration)) {
-      return `<select data-channel="${esc(d.name)}" ${busy ? "disabled" : ""} aria-label="Channel of ${esc(d.title)}">
+      return `<select data-channel="${esc(d.name)}" ${busy ? "disabled" : ""} aria-label="${this._text("Channel of {device}", { device: d.title })}">
         ${["stable", "main"]
           .map(
             (c) =>
-              `<option value="${c}" ${d.channel === c ? "selected" : ""}>${CHANNEL_LABELS[c]}</option>`,
+              `<option value="${c}" ${d.channel === c ? "selected" : ""}>${this._text(CHANNEL_LABELS[c])}</option>`,
           )
           .join("")}
       </select>`;
     }
     if (!d.channel) return `<span class="muted">—</span>`;
-    const label = CHANNEL_LABELS[d.channel] || d.channel;
+    const label = this._t(CHANNEL_LABELS[d.channel] || d.channel);
     const ref = d.channel === "pinned" && d.ref ? ` <span class="muted">${esc(d.ref)}</span>` : "";
-    const why = d.config_kind === "custom" ? ` title="Set by ref: in your own config"` : "";
+    const why = d.config_kind === "custom" ? ` title="${this._text("Set by ref: in your own config")}"` : "";
     return `<span${why}>${esc(label)}</span>${ref}`;
   }
 
@@ -1186,20 +1321,18 @@ class LevoitEsphomePanel extends HTMLElement {
   _esphome(d) {
     if (!d.esphome_deployed && !d.esphome_current) return `<span class="muted">—</span>`;
     if (d.esphome_current && d.esphome_deployed && d.esphome_current !== d.esphome_deployed)
-      return `${esc(d.esphome_deployed)}<div class="sub" title="The Device Builder runs a newer ESPHome; the next compile and upload brings it">builder ${esc(
-        d.esphome_current,
-      )}</div>`;
+      return `${esc(d.esphome_deployed)}<div class="sub" title="${this._text("The Device Builder runs a newer ESPHome; the next compile and upload brings it")}">${this._text("builder {version}", { version: d.esphome_current })}</div>`;
     return esc(d.esphome_deployed || d.esphome_current);
   }
 
   _actions(d) {
     if (!d.configuration)
-      return `<button class="btn" data-action="navigate" data-path="${esc(this._addPath(d.name))}" title="Add device: a config for this device, updated over the air">Add config</button>`;
+      return `<button class="btn" data-action="navigate" data-path="${esc(this._addPath(d.name))}" title="${this._text("Add device: a config for this device, updated over the air")}">${this._text("Add config")}</button>`;
     const busy = this._busy.has(d.name) || d.building;
     const dis = busy ? "disabled" : "";
-    return `<button class="btn" data-action="compile" data-name="${esc(d.name)}" ${dis}>Compile</button>
+    return `<button class="btn" data-action="compile" data-name="${esc(d.name)}" ${dis}>${this._text("Compile")}</button>
       <button class="btn ${d.update_available ? "primary" : ""}" data-action="upload" data-name="${esc(d.name)}" ${dis}>${
-        d.update_available ? "Update" : "Compile &amp; upload"
+        d.update_available ? this._text("Update") : this._text("Compile & upload")
       }</button>`;
   }
 
@@ -1207,7 +1340,7 @@ class LevoitEsphomePanel extends HTMLElement {
     // the name opens the device page (settings); the HA device page is linked there
     const pagePath = this._devicePath(d.name);
     const deviceLink = d.device_id
-      ? `<a href="${esc(pagePath)}" data-action="navigate" data-path="${esc(pagePath)}" title="Settings of ${esc(d.title)}">${esc(d.title)}</a>`
+      ? `<a href="${esc(pagePath)}" data-action="navigate" data-path="${esc(pagePath)}" title="${this._text("Settings of {device}", { device: d.title })}">${esc(d.title)}</a>`
       : esc(d.title);
     const latest = d.latest
       ? d.latest_url
@@ -1217,21 +1350,21 @@ class LevoitEsphomePanel extends HTMLElement {
     // installed, and the version it goes to when there is an update
     const firmware = `<div class="fw"><span class="mono muted">${d.installed ? esc(d.installed) : "—"}</span>${
       d.update_available && latest
-        ? `<svg class="fw-arrow" viewBox="0 0 24 24" role="img" aria-label="to"><path d="M4,11V13H16L10.5,18.5L11.92,19.92L19.84,12L11.92,4.08L10.5,5.5L16,11H4Z"></path></svg>${latest}`
+        ? `<svg class="fw-arrow" viewBox="0 0 24 24" role="img" aria-label="${this._text("to")}"><path d="M4,11V13H16L10.5,18.5L11.92,19.92L19.84,12L11.92,4.08L10.5,5.5L16,11H4Z"></path></svg>${latest}`
         : ""
     }</div>`;
     return `<tr class="${d.update_available ? "has-update" : ""}">
-      <td class="device" data-label="Device">
+      <td class="device" data-label="${this._text("Device")}">
         <div class="name">${deviceLink}</div>
         <div class="sub mono">${esc(d.configuration || d.name)}</div>
       </td>
-      <td data-label="Hardware">${d.model ? esc(d.model) : `<span class="muted">—</span>`}<div class="sub">${
-        d.config_kind ? esc(KIND_LABELS[d.config_kind] || d.config_kind) : d.configuration ? "…" : "No config yet"
+      <td data-label="${this._text("Hardware")}">${d.model ? esc(d.model) : `<span class="muted">—</span>`}<div class="sub">${
+        d.config_kind ? this._text(KIND_LABELS[d.config_kind] || d.config_kind) : d.configuration ? "…" : this._t("No config yet")
       }</div></td>
-      <td data-label="Channel">${this._channel(d)}</td>
-      <td data-label="Firmware">${firmware}<div class="fw-status">${this._status(d)}</div>${this._lastBuild(d)}</td>
-      <td data-label="Filter">${this._filter(d)}</td>
-      <td data-label="ESPHome" class="mono">${this._esphome(d)}</td>
+      <td data-label="${this._text("Channel")}">${this._channel(d)}</td>
+      <td data-label="${this._text("Firmware")}">${firmware}<div class="fw-status">${this._status(d)}</div>${this._lastBuild(d)}</td>
+      <td data-label="${this._text("Filter")}">${this._filter(d)}</td>
+      <td data-label="${this._text("ESPHome")}" class="mono">${this._esphome(d)}</td>
       <td class="actions">${this._actions(d)}</td>
     </tr>`;
   }
@@ -1241,26 +1374,26 @@ class LevoitEsphomePanel extends HTMLElement {
     const heads = this._data?.heads || {};
     const head = (channel) =>
       heads[channel]
-        ? `<div class="rel"><span class="rel-label">${CHANNEL_LABELS[channel]}</span><a class="mono" href="${esc(
+        ? `<div class="rel"><span class="rel-label">${this._text(CHANNEL_LABELS[channel])}</span><a class="mono" href="${esc(
             heads[channel].url,
           )}" target="_blank" rel="noreferrer">${esc(heads[channel].version)}</a></div>`
         : "";
     const due = (this._data?.devices || []).filter((d) => d.update_available && d.configuration).length;
     const anyBusy = this._updatingAll || (this._data?.devices || []).some((d) => d.building);
-    const checked = this._data?.checked_at ? `Checked ${esc(this._time(this._data.checked_at))}` : "";
+    const checked = this._data?.checked_at ? this._text("Checked {time}", { time: this._time(this._data.checked_at) }) : "";
     const unreachable =
-      this._data && !this._data.last_update_success ? `<span class="bad">Device Builder not reachable</span>` : "";
+      this._data && !this._data.last_update_success ? `<span class="bad">${this._text("Device Builder not reachable")}</span>` : "";
     return `<div class="card releases">
       ${head("stable")}${head("main")}
       <div class="rel-when muted">${[checked, unreachable].filter(Boolean).join(" · ")}</div>
       <button class="btn text" data-action="check" ${this._checking ? "disabled" : ""}>${
-        this._checking ? `<span class="spinner"></span> Checking…` : "Check now"
+        this._checking ? `<span class="spinner"></span> ${this._text("Checking…")}` : this._t("Check now")
       }</button>
       ${
         due
           ? `<button class="btn primary icon-text" data-action="update-all" ${anyBusy ? "disabled" : ""}>${icon(
               "download",
-            )}<span>${this._updatingAll ? "Updating…" : `Update all (${due})`}</span></button>`
+            )}<span>${this._updatingAll ? this._t("Updating…") : this._t("Update all ({count})", { count: due })}</span></button>`
           : ""
       }
     </div>`;
@@ -1269,32 +1402,32 @@ class LevoitEsphomePanel extends HTMLElement {
   _body() {
     if (this._error)
       return `<div class="card empty"><p class="bad">${esc(this._error)}</p>
-        <p class="muted">Is Levoit ESPHome set up and loaded?</p>
-        <button class="btn" data-action="retry">Try again</button></div>`;
-    if (!this._data) return `<div class="card empty"><span class="spinner"></span> Loading…</div>`;
+        <p class="muted">${this._text("Is Levoit ESPHome set up and loaded?")}</p>
+        <button class="btn" data-action="retry">${this._text("Try again")}</button></div>`;
+    if (!this._data) return `<div class="card empty"><span class="spinner"></span> ${this._text("Loading…")}</div>`;
     const devices = this._data.devices;
     const pending = this._data.pending || [];
     if (!devices.length && !pending.length)
       return `<div class="card empty">
         <div class="big-icon">${icon("purifier")}</div>
-        <p>No Levoit or Philips ESPHome device found yet.</p>
-        <p class="muted">A device shows up when its Device Builder config loads the levoit or philips component, or when it reports the esp_version or model text sensor.</p>
-        <button class="btn primary" data-action="navigate" data-path="${esc(this._addPath())}">Add device</button>
+        <p>${this._text("No Levoit or Philips ESPHome device found yet.")}</p>
+        <p class="muted">${this._text("A device shows up when its Device Builder config loads the levoit or philips component, or when it reports the esp_version or model text sensor.")}</p>
+        <button class="btn primary" data-action="navigate" data-path="${esc(this._addPath())}">${this._text("Add device")}</button>
       </div>`;
     const updates = devices.filter((d) => d.update_available).length;
     const noConfig = devices.filter((d) => !d.configuration).length;
     return `<div class="card">
       <div class="card-head">
-        <span><b>${devices.length} device${devices.length === 1 ? "" : "s"}</b>${
-          updates ? ` · ${updates} to update` : ""
-        }${noConfig ? ` · ${noConfig} without a config` : ""}${
-          pending.length ? ` · ${pending.length} not flashed yet` : ""
+        <span><b>${this._text(devices.length === 1 ? "{count} device" : "{count} devices", { count: devices.length })}</b>${
+          updates ? this._t(" · {count} to update", { count: updates }) : ""
+        }${noConfig ? this._t(" · {count} without a config", { count: noConfig }) : ""}${
+          pending.length ? this._t(" · {count} not flashed yet", { count: pending.length }) : ""
         }</span>
       </div>
       <table>
         <thead><tr>
-          <th>Device</th><th>Hardware</th><th>Channel</th><th>Firmware</th>
-          <th>Filter</th><th>ESPHome</th><th><span class="sr">Actions</span></th>
+          <th>${this._text("Device")}</th><th>${this._text("Hardware")}</th><th>${this._text("Channel")}</th><th>${this._text("Firmware")}</th>
+          <th>${this._text("Filter")}</th><th>${this._text("ESPHome")}</th><th><span class="sr">${this._text("Actions")}</span></th>
         </tr></thead>
         <tbody>${this._configRows(devices, pending)}</tbody>
       </table>
@@ -1324,26 +1457,26 @@ class LevoitEsphomePanel extends HTMLElement {
   _pendingRow(p) {
     const busy = this._busy.has(p.name) || p.building;
     const builderUrl = this._data?.builder_url;
-    const status = p.building ? this._buildChip(p) : `<span class="chip info">Not flashed yet</span>`;
+    const status = p.building ? this._buildChip(p) : `<span class="chip info">${this._text("Not flashed yet")}</span>`;
     const none = `<span class="muted">—</span>`;
     return `<tr class="pending">
-      <td class="device" data-label="Device">
+      <td class="device" data-label="${this._text("Device")}">
         <div class="name">${esc(p.title)}</div>
         <div class="sub mono">${esc(p.configuration)}</div>
       </td>
-      <td data-label="Hardware">${p.model ? esc(p.model) : none}${
-        p.config_kind ? `<div class="sub">${esc(KIND_LABELS[p.config_kind] || p.config_kind)}</div>` : ""
+      <td data-label="${this._text("Hardware")}">${p.model ? esc(p.model) : none}${
+        p.config_kind ? `<div class="sub">${this._text(KIND_LABELS[p.config_kind] || p.config_kind)}</div>` : ""
       }</td>
-      <td data-label="Channel">${none}</td>
-      <td data-label="Firmware"><div class="fw"><span class="muted">not flashed</span></div><div class="fw-status">${status}</div>${this._lastBuild(p)}
-        <div class="sub hint">Device Builder: open ${esc(p.configuration)}, Install, Plug into this computer</div>
+      <td data-label="${this._text("Channel")}">${none}</td>
+      <td data-label="${this._text("Firmware")}"><div class="fw"><span class="muted">${this._text("not flashed")}</span></div><div class="fw-status">${status}</div>${this._lastBuild(p)}
+        <div class="sub hint">${this._text("Device Builder: open {configuration}, Install, Plug into this computer", { configuration: p.configuration })}</div>
       </td>
-      <td data-label="Filter">${none}</td>
-      <td data-label="ESPHome">${none}</td>
+      <td data-label="${this._text("Filter")}">${none}</td>
+      <td data-label="${this._text("ESPHome")}">${none}</td>
       <td class="actions">
-        <button class="btn" data-action="compile" data-name="${esc(p.name)}" ${busy ? "disabled" : ""} title="Check that the config builds, before flashing">Compile</button>${
+        <button class="btn" data-action="compile" data-name="${esc(p.name)}" ${busy ? "disabled" : ""} title="${this._text("Check that the config builds, before flashing")}">${this._text("Compile")}</button>${
           builderUrl
-            ? `<button class="btn primary" data-action="navigate" data-path="${esc(builderUrl)}" title="Flash it there over USB: Install, Plug into this computer">Open Device Builder</button>`
+            ? `<button class="btn primary" data-action="navigate" data-path="${esc(builderUrl)}" title="${this._text("Flash it there over USB: Install, Plug into this computer")}">${this._text("Open Device Builder")}</button>`
             : ""
         }
       </td>
@@ -1383,10 +1516,11 @@ class LevoitEsphomePanel extends HTMLElement {
       onPage || onEditor || onDetail || onAdd
         ? ""
         : `<div class="tabs" role="tablist">
-          <button class="tab${onDevices ? " on" : ""}" role="tab" aria-selected="${onDevices}" data-action="navigate" data-path="${esc(this._base)}">Devices</button>
-          <button class="tab${onGroups ? " on" : ""}" role="tab" aria-selected="${onGroups}" data-action="navigate" data-path="${esc(this._groupsPath())}">Purifier groups</button>
-          <button class="tab${onConfig ? " on" : ""}" role="tab" aria-selected="${onConfig}" data-action="navigate" data-path="${esc(this._base)}/config">Updates &amp; config${
-            updates ? `<span class="tab-badge" title="${updates} with an update">${updates}</span>` : ""
+          <button class="tab${onDevices ? " on" : ""}" role="tab" aria-selected="${onDevices}" data-action="navigate" data-path="${esc(this._base)}">${this._text("Devices")}</button>
+          <button class="tab${onGroups && !this._automation ? " on" : ""}" role="tab" aria-selected="${onGroups && !this._automation}" data-action="navigate" data-path="${esc(this._groupsPath("", false))}">${this._text("Purifier groups")}</button>
+          <button class="tab${onGroups && this._automation ? " on" : ""}" role="tab" aria-selected="${Boolean(onGroups && this._automation)}" data-action="navigate" data-path="${esc(this._groupsPath("", true))}">${this._text("Automations")}</button>
+          <button class="tab${onConfig ? " on" : ""}" role="tab" aria-selected="${onConfig}" data-action="navigate" data-path="${esc(this._base)}/config">${this._text("Updates & config")}${
+            updates ? `<span class="tab-badge" title="${this._text("{count} with an update", { count: updates })}">${updates}</span>` : ""
           }</button>
         </div>`;
     // the view first: the editor makes its draft, which the toolbar shows
@@ -1405,7 +1539,8 @@ class LevoitEsphomePanel extends HTMLElement {
               : this._overview();
     const draft = onEditor ? this._edit?.draft : null;
     const invalid =
-      !draft || this._draftMembers().length < 2 || Boolean(this._thresholdError()) || this._edit.saving;
+      !draft || !this._validGroupMembers(this._draftMembers().length, draft.humidifiers?.length || 0)
+      || Boolean(this._thresholdError() || this._humidityControlError()) || this._edit.saving;
     // the theme's light or dark mode: a few colours of our own follow it
     this.toggleAttribute("dark", Boolean(this._hass?.themes?.darkMode));
     const haDevice = onPage && this._page?.device_id ? `/config/devices/device/${this._page.device_id}` : null;
@@ -1417,84 +1552,82 @@ class LevoitEsphomePanel extends HTMLElement {
       <div class="toolbar">
         ${
           showMenu
-            ? `<button class="icon-btn" data-action="menu" aria-label="Menu">${icon("menu")}</button>`
+            ? `<button class="icon-btn" data-action="menu" aria-label="${this._text("Menu")}">${icon("menu")}</button>`
             : ""
         }${
           onPage
-            ? `<button class="icon-btn back" data-action="navigate" data-path="${esc(this._base)}" aria-label="All devices" title="All devices">${icon("back")}</button>`
+            ? `<button class="icon-btn back" data-action="navigate" data-path="${esc(this._base)}" aria-label="${this._text("All devices")}" title="${this._text("All devices")}">${icon("back")}</button>`
             : onAdd
-              ? `<button class="icon-btn back" data-action="navigate" data-path="${esc(this._base)}/config" aria-label="Updates and config" title="Updates &amp; config">${icon("back")}</button>`
+              ? `<button class="icon-btn back" data-action="navigate" data-path="${esc(this._base)}/config" aria-label="${this._text("Updates & config")}" title="${this._text("Updates & config")}">${icon("back")}</button>`
               : onEditor && draft?.id
-              ? `<button class="icon-btn back" data-action="navigate" data-path="${esc(this._groupsPath(encodeURIComponent(draft.id)))}" aria-label="Back to the group" title="Back to the group">${icon("back")}</button>`
+              ? `<button class="icon-btn back" data-action="navigate" data-path="${esc(this._groupsPath(encodeURIComponent(draft.id)))}" aria-label="${this._text("Back to the group")}" title="${this._text("Back to the group")}">${icon("back")}</button>`
               : onEditor || onDetail
-                ? `<button class="icon-btn back" data-action="navigate" data-path="${esc(this._groupsPath())}" aria-label="All purifier groups" title="All purifier groups">${icon("back")}</button>`
+                ? `<button class="icon-btn back" data-action="navigate" data-path="${esc(this._groupsPath())}" aria-label="${this._text(this._automation ? "All automations" : "All purifier groups")}" title="${this._text(this._automation ? "All automations" : "All purifier groups")}">${icon("back")}</button>`
                 : ""
         }
         <div class="title">${
           onPage
             ? esc(pageTitle)
             : onAdd
-              ? `Add device${
+              ? `${this._text("Add device")}${
                   this._add?.model && this._wzModel() ? `<div class="subtitle">${esc(this._wzModel().title)}</div>` : ""
                 }`
               : onEditor
-              ? `${esc(draft?.name?.trim() || (draft?.id ? "Purifier group" : "New group"))}<div class="subtitle">Purifier group</div>`
+              ? `${esc(draft?.name?.trim() || (draft?.id ? this._text("Purifier group") : this._text("New group")))}<div class="subtitle">${this._text("Purifier group")}</div>`
               : detail
-                ? `${esc(detail.name)}<div class="subtitle">Purifier group · ${detail.members.length} purifiers</div>`
+                ? `${esc(detail.name)}<div class="subtitle">${this._text("Purifier group · {count} purifiers", { count: detail.members.length })}</div>`
                 : "Levoit ESPHome"
         }</div>
         ${
           detail
             ? `<button class="tb-btn" data-action="navigate" data-path="${esc(
                 this._groupsPath(`${encodeURIComponent(detail.id)}/edit`),
-              )}" title="Edit the group">${icon("pencil")}<span>Edit group</span></button>`
+              )}" title="${this._text("Edit the group")}">${icon("pencil")}<span>${this._text("Edit group")}</span></button>`
             : ""
         }
         ${
           draft?.id
-            ? `<button class="tb-btn" data-action="ed-delete" title="Delete this group">${icon("delete")}<span>Delete group</span></button>`
+            ? `<button class="tb-btn" data-action="ed-delete" title="${this._text("Delete this group")}">${icon("delete")}<span>${this._text("Delete group")}</span></button>`
             : ""
         }${
           draft
-            ? `<button class="tb-btn strong" data-action="ed-save" ${invalid ? "disabled" : ""} title="Save the group">${icon(
+            ? `<button class="tb-btn strong" data-action="ed-save" ${invalid ? "disabled" : ""} title="${this._text("Save the group")}">${icon(
                 "check",
-              )}<span>Save</span></button>`
+              )}<span>${this._text("Save")}</span></button>`
             : ""
         }
         ${
           haDevice
-            ? `<button class="tb-btn" data-action="navigate" data-path="${esc(haDevice)}" title="The Home Assistant device page: every entity">${icon(
+            ? `<button class="tb-btn" data-action="navigate" data-path="${esc(haDevice)}" title="${this._text("The Home Assistant device page: every entity")}">${icon(
                 "open",
-              )}<span>Device page</span></button>`
+              )}<span>${this._text("Device page")}</span></button>`
             : ""
         }
         ${
           builderUrl && !onPage && !onEditor && !onDetail && !onAdd
-            ? `<button class="tb-btn" data-action="navigate" data-path="${esc(builderUrl)}" title="Open the ESPHome Device Builder">${icon(
+            ? `<button class="tb-btn" data-action="navigate" data-path="${esc(builderUrl)}" title="${this._text("Open the ESPHome Device Builder")}">${icon(
                 "builder",
-              )}<span>Device Builder</span></button>`
+              )}<span>${this._text("Device Builder")}</span></button>`
             : ""
         }
         ${
           onPage || onEditor || onDetail || onAdd
             ? ""
-            : `<button class="tb-btn" data-action="navigate" data-path="${esc(this._addPath())}" title="Add a device: a Device Builder config from a template">${icon(
+            : `<button class="tb-btn" data-action="navigate" data-path="${esc(this._addPath())}" title="${this._text("Add a device: a Device Builder config from a template")}">${icon(
                 "plus",
-              )}<span>Add device</span></button>`
+              )}<span>${this._text("Add device")}</span></button>`
         }
       </div>
       <div class="content">
         ${
           version && LOADED_VERSION && version !== LOADED_VERSION
-            ? `<div class="notice">Levoit ESPHome was updated to ${esc(version)}; this page still runs ${esc(
-                LOADED_VERSION,
-              )}. <button class="btn primary" data-action="reload">Reload this page</button></div>`
+            ? `<div class="notice">${this._text("Levoit ESPHome was updated to {current}; this page still runs {loaded}.", { current: version, loaded: LOADED_VERSION })} <button class="btn primary" data-action="reload">${this._text("Reload this page")}</button></div>`
             : ""
         }
         ${tabs}
         ${view}
         <div class="footer muted">Levoit ESPHome${version ? ` ${esc(version)}` : ""}${
-          onConfig ? " · builds run in the ESPHome Device Builder; the last build's output is under Log" : ""
+          onConfig ? this._t(" · builds run in the ESPHome Device Builder; the last build's output is under Log") : ""
         }</div>
       </div>
       ${this._logDialog()}`;
@@ -1570,7 +1703,7 @@ class LevoitEsphomePanel extends HTMLElement {
       if (!a.step) {
         if (a.forName) {
           const device = options.existing.find((d) => d.name === a.forName);
-          if (!device) a.error = `${a.forName} is not a device without a config`;
+          if (!device) a.error = this._t("{name} is not a device without a config", { name: a.forName });
           else {
             a.name = device.name;
             if (device.model && options.models.some((m) => m.model === device.model)) a.model = device.model;
@@ -1622,8 +1755,9 @@ class LevoitEsphomePanel extends HTMLElement {
   }
 
   _wzEspTitle() {
-    if (this._add.variant === "custom") return `Other ESP (${this._add.custom?.board || "own board"})`;
-    return this._wzVariant()?.title || "";
+    if (this._add.variant === "custom")
+      return this._t("Other ESP ({board})", { board: this._add.custom?.board || this._t("own board") });
+    return this._t(this._wzVariant()?.title);
   }
 
   // board and pins of the user's own ESP, as onboarding.validate_custom checks them
@@ -1633,12 +1767,12 @@ class LevoitEsphomePanel extends HTMLElement {
     const pin = (v) => /^(?:gpio)?0*\d{1,2}$/i.exec((v || "").trim());
     const number = (m) => Number(/\d+$/.exec(m[0])[0]);
     if (!/^[a-z0-9][a-z0-9_.-]*$/.test((c.board || "").trim().toLowerCase()))
-      errors.board = "Use an ESPHome board name: lowercase letters, digits, hyphens, underscores and dots.";
+      errors.board = this._t("Use an ESPHome board name: lowercase letters, digits, hyphens, underscores and dots.");
     const rx = pin(c.rx_pin);
     const tx = pin(c.tx_pin);
-    if (!rx) errors.rx_pin = "Enter a GPIO number, e.g. GPIO5.";
-    if (!tx) errors.tx_pin = "Enter a GPIO number, e.g. GPIO4.";
-    else if (rx && number(rx) === number(tx)) errors.tx_pin = "RX and TX must be different pins.";
+    if (!rx) errors.rx_pin = this._t("Enter a GPIO number, e.g. GPIO5.");
+    if (!tx) errors.tx_pin = this._t("Enter a GPIO number, e.g. GPIO4.");
+    else if (rx && number(rx) === number(tx)) errors.tx_pin = this._t("RX and TX must be different pins.");
     return errors;
   }
 
@@ -1711,7 +1845,7 @@ class LevoitEsphomePanel extends HTMLElement {
     } catch (err) {
       if (this._add === a) {
         a.custom = { board: "", rx_pin: "", tx_pin: "", boards: [] };
-        this._toast(`Template: ${err.message || err}`);
+        this._toast(this._t("Template: {reason}", { reason: this._t(err.message || String(err)) }));
       }
     } finally {
       if (this._add === a) {
@@ -1768,11 +1902,11 @@ class LevoitEsphomePanel extends HTMLElement {
     const a = this._add;
     const c = a.nameCheck;
     const typed = this._wzName();
-    if (!typed) return { text: "Lowercase letters, digits and hyphens, at most 31 characters.", cls: "" };
-    if (!c || c.name !== typed) return { text: "Checking…", cls: "" };
-    if (c.ok) return { text: `${c.name}.yaml in the Device Builder; on the network as ${c.name}.local`, cls: "ok" };
-    const suggestion = c.suggestion && c.suggestion !== c.name ? ` Free: ${c.suggestion}` : "";
-    return { text: `${c.message}${suggestion}`, cls: "bad" };
+    if (!typed) return { text: this._t("Lowercase letters, digits and hyphens, at most 31 characters."), cls: "" };
+    if (!c || c.name !== typed) return { text: this._t("Checking…"), cls: "" };
+    if (c.ok) return { text: this._t("{name}.yaml in the Device Builder; on the network as {name}.local", { name: c.name }), cls: "ok" };
+    const suggestion = c.suggestion && c.suggestion !== c.name ? this._t(" Free: {name}", { name: c.suggestion }) : "";
+    return { text: this._t(c.message) + suggestion, cls: "bad" };
   }
 
   // the custom form's hints and the Next button, in place (as the name)
@@ -1874,16 +2008,16 @@ class LevoitEsphomePanel extends HTMLElement {
     const a = this._add;
     if (!a) return "";
     if (a.error)
-      return `<div class="card empty"><p class="bad">${esc(a.error)}</p>
-        <button class="btn" data-action="wz-retry">Try again</button></div>`;
+      return `<div class="card empty"><p class="bad">${this._text(a.error)}</p>
+        <button class="btn" data-action="wz-retry">${this._text("Try again")}</button></div>`;
     if (!a.options || (a.loading && !a.step))
-      return `<div class="card empty"><span class="spinner"></span> Loading…</div>`;
+      return `<div class="card empty"><span class="spinner"></span> ${this._text("Loading…")}</div>`;
     if (a.finished) return this._wzDone();
     const steps = this._wzSteps();
     const i = steps.indexOf(a.step);
     const stepper = `<div class="wz-progress"><ol class="wz-steps" aria-label="Steps">${steps
       .map((s, n) => {
-        const label = WIZARD_STEPS[s];
+        const label = this._text(WIZARD_STEPS[s]);
         const state = n < i ? "done" : n === i ? "on" : "todo";
         const dot = `<span class="wz-dot">${state === "done" ? icon("check") : n + 1}</span><span class="wz-label">${label}</span>`;
         // before Create, a done step can be opened again; after it, the config exists
@@ -1910,13 +2044,13 @@ class LevoitEsphomePanel extends HTMLElement {
       return `<div class="wz">${stepper}<div class="card wz-card">${screens[a.step]()}</div>${this._wzAfterNav()}</div>`;
     const last = a.step === "create";
     const nav = `<div class="wz-nav">
-      <button class="btn" data-action="wz-back" ${a.creating ? "disabled" : ""}>${i === 0 ? "Cancel" : "Back"}</button>
+      <button class="btn" data-action="wz-back" ${a.creating ? "disabled" : ""}>${i === 0 ? this._text("Cancel") : this._text("Back")}</button>
       ${
         last
           ? `<button class="btn primary" data-action="wz-create" ${
               a.creating || !this._wzCanProceed("protection") ? "disabled" : ""
-            }>${a.creating ? `<span class="spinner light"></span> Creating…` : "Create config"}</button>`
-          : `<button class="btn primary" data-action="wz-next" ${this._wzCanProceed(a.step) ? "" : "disabled"}>Next</button>`
+            }>${a.creating ? `<span class="spinner light"></span> ${this._text("Creating…")}` : this._text("Create config")}</button>`
+          : `<button class="btn primary" data-action="wz-next" ${this._wzCanProceed(a.step) ? "" : "disabled"}>${this._text("Next")}</button>`
       }
     </div>`;
     return `<div class="wz">${stepper}<div class="card wz-card">${screens[a.step]()}</div>${nav}</div>`;
@@ -1995,7 +2129,7 @@ class LevoitEsphomePanel extends HTMLElement {
       )
       .join("");
     return `${this._wzHead(
-      "Which device?",
+      this._t("Which device?"),
       `The models with a template in tuct/levoit: Add device makes their config. Photos and notes from the <a href="https://github.com/tuct/levoit#readme" target="_blank" rel="noreferrer">tuct/levoit</a> gallery.`,
     )}${grids}${
       others
@@ -2018,8 +2152,8 @@ class LevoitEsphomePanel extends HTMLElement {
             `data-file="${esc(v.file)}"`,
             a.variant === v.file,
             this._wzBoardTile(v.board),
-            esc(v.title),
-            `Board ${esc(v.board)} · a template config: follows tuct/levoit`,
+            this._text(v.title),
+            this._text("Board {board} · a template config: follows tuct/levoit", { board: v.board }),
           ),
         )
         .join("") +
@@ -2035,9 +2169,7 @@ class LevoitEsphomePanel extends HTMLElement {
     if (a.variant === "custom") {
       const base = m.variants.find((v) => v.file === m.custom_base);
       if (a.customLoading || !a.custom)
-        custom = `<div class="wz-custom"><div class="hint pad"><span class="spinner"></span> Reading the ${esc(
-          base?.title || "",
-        )} template…</div></div>`;
+        custom = `<div class="wz-custom"><div class="hint pad"><span class="spinner"></span> ${this._text("Reading the {template} template…", { template: this._t(base?.title) })}</div></div>`;
       else {
         const errors = this._wzCustomErrors();
         const c = a.custom;
@@ -2048,14 +2180,18 @@ class LevoitEsphomePanel extends HTMLElement {
             hint,
           )}">${esc(errors[key] || hint)}</span></label>`;
         custom = `<div class="wz-custom">
-          <div class="hint pad">Made from the ${esc(base?.title || "")} config of tuct/levoit with your board and pins. Updates never rewrite it; they only build the newer component it pulls. They must match how the ESP is wired: <a href="${DEVICES_URL}${esc(
-            folder,
-          )}" target="_blank" rel="noreferrer">wiring notes</a>.</div>
+          <div class="hint pad">${this._markup(
+            "Made from the {template} config of tuct/levoit with your board and pins. Updates never rewrite it; they only build the newer component it pulls. They must match how the ESP is wired: {link}.",
+            {
+              template: this._text(base?.title),
+              link: `<a href="${DEVICES_URL}${esc(folder)}" target="_blank" rel="noreferrer">${this._text("wiring notes")}</a>`,
+            },
+          )}</div>
           <div class="wz-fields">
-            ${field("board", "ESP board", "ESPHome board name, e.g. seeed_xiao_esp32s3 or esp32-c6-devkitc-1", 'list="wz-boards"')}
+            ${field("board", this._text("ESP board"), this._t("ESPHome board name, e.g. seeed_xiao_esp32s3 or esp32-c6-devkitc-1"), 'list="wz-boards"')}
             <datalist id="wz-boards">${(c.boards || []).map((b) => `<option value="${esc(b)}">`).join("")}</datalist>
-            ${field("rx_pin", "RX pin", "The ESP pin wired to the MCU's TX, e.g. GPIO5")}
-            ${field("tx_pin", "TX pin", "The ESP pin wired to the MCU's RX, e.g. GPIO4")}
+            ${field("rx_pin", this._text("RX pin"), this._t("The ESP pin wired to the MCU's TX, e.g. GPIO5"))}
+            ${field("tx_pin", this._text("TX pin"), this._t("The ESP pin wired to the MCU's RX, e.g. GPIO4"))}
           </div></div>`;
       }
     }
@@ -2123,10 +2259,10 @@ class LevoitEsphomePanel extends HTMLElement {
         .map((d) => {
           const other = Boolean(d.model && d.model !== m.model);
           const hint = other
-            ? `reports ${esc(d.model)}, not a ${esc(m.title)}`
+            ? this._text("reports {model}, not a {expected}", { model: d.model, expected: m.title })
             : d.model
               ? esc(d.model)
-              : "model not reported (firmware before 1.7.1)";
+              : this._text("model not reported (firmware before 1.7.1)");
           return this._wzOption(
             "wz-device",
             `data-name="${esc(d.name)}"`,
@@ -2141,24 +2277,24 @@ class LevoitEsphomePanel extends HTMLElement {
         })
         .join("");
     return `${this._wzHead(
-      "A new device, or one Home Assistant knows?",
-      "A device that runs the firmware already but has no config in this Device Builder keeps its name and API key; the next update installs the new config over the air.",
+      this._text("A new device, or one Home Assistant knows?"),
+      this._text("A device that runs the firmware already but has no config in this Device Builder keeps its name and API key; the next update installs the new config over the air."),
     )}<div class="wz-grid">${cards}</div>`;
   }
 
   _wzChannel() {
     const a = this._add;
-    return `<div class="wz-field"><span class="field">Update channel</span>
-      <div class="segs" role="group" aria-label="Update channel">${[
+    return `<div class="wz-field"><span class="field">${this._text("Update channel")}</span>
+      <div class="segs" role="group" aria-label="${this._text("Update channel")}">${[
         ["stable", "Stable"],
         ["main", "Main"],
       ]
         .map(
           ([v, t]) =>
-            `<button class="seg${a.channel === v ? " on" : ""}" aria-pressed="${a.channel === v}" data-action="wz-set" data-field="channel" data-value="${v}">${t}</button>`,
+            `<button class="seg${a.channel === v ? " on" : ""}" aria-pressed="${a.channel === v}" data-action="wz-set" data-field="channel" data-value="${v}">${this._text(t)}</button>`,
         )
         .join("")}</div>
-      <span class="hint">Stable gets releases, main every merge.</span></div>`;
+      <span class="hint">${this._text("Stable gets releases, main every merge.")}</span></div>`;
   }
 
   _wzNameScreen() {
@@ -2167,21 +2303,21 @@ class LevoitEsphomePanel extends HTMLElement {
     if (d)
       return `${this._wzHead(
         esc(d.title),
-        "The device keeps its name, so Home Assistant keeps the device and its history.",
+        this._text("The device keeps its name, so Home Assistant keeps the device and its history."),
       )}
       <div class="wz-fields">
-        <label class="field">Name<input class="inp" type="text" value="${esc(d.name)}" readonly><span class="hint">Fixed: the device's ESPHome name</span></label>
-        <label class="field">OTA password<input class="inp" type="password" data-wz="ota_password" value="${esc(
+        <label class="field">${this._text("Name")}<input class="inp" type="text" value="${esc(d.name)}" readonly><span class="hint">${this._text("Fixed: the device's ESPHome name")}</span></label>
+        <label class="field">${this._text("OTA password")}<input class="inp" type="password" data-wz="ota_password" value="${esc(
           a.otaPassword,
-        )}" autocomplete="new-password"><span class="hint">Home Assistant does not know it: the OTA password the device was built with, if it has one. Leave it empty if not.</span></label>
+        )}" autocomplete="new-password"><span class="hint">${this._text("Home Assistant does not know it: the OTA password the device was built with, if it has one. Leave it empty if not.")}</span></label>
       </div>${this._wzChannel()}`;
     const { text, cls } = this._wzNameMessage();
     return `${this._wzHead(
-      "Name and channel",
-      "The ESPHome name: the config file, the device's hostname and the names of its secrets come from it.",
+      this._text("Name and channel"),
+      this._text("The ESPHome name: the config file, the device's hostname and the names of its secrets come from it."),
     )}
       <div class="wz-fields">
-        <label class="field">Name<input class="inp${cls === "bad" ? " err" : ""}" type="text" data-wz="name" value="${esc(
+        <label class="field">${this._text("Name")}<input class="inp${cls === "bad" ? " err" : ""}" type="text" data-wz="name" value="${esc(
           a.name,
         )}" autocomplete="off" spellcheck="false" maxlength="31"><span class="hint wz-msg ${cls}" data-wz-name-msg>${esc(
           text,
@@ -2196,57 +2332,74 @@ class LevoitEsphomePanel extends HTMLElement {
     const name = this._wzName();
     const secret = (what) => `<code>${esc(name.replace(/-/g, "_"))}_${what}</code>`;
     const rows = [];
-    if (!d) rows.push(["API encryption", `A new key, stored in the Device Builder's secrets.yaml as ${secret("api_key")}.`]);
+    if (!d) rows.push(["API encryption", this._markup("A new key, stored in the Device Builder's secrets.yaml as {secret}.", { secret: secret("api_key") })]);
     else if (d.api_key)
       rows.push([
         "API encryption",
-        `The key Home Assistant uses for the device, stored as ${secret("api_key")}, so Home Assistant keeps the device.`,
+        this._markup("The key Home Assistant uses for the device, stored as {secret}, so Home Assistant keeps the device.", {
+          secret: secret("api_key"),
+        }),
       ]);
-    else rows.push(["API encryption", "None: Home Assistant has no key for this device."]);
+    else rows.push(["API encryption", this._text("None: Home Assistant has no key for this device.")]);
     if (!d)
       rows.push([
         "OTA updates",
         o.ota_encryption
-          ? "Encrypted with the API key (<code>ota: encryption:</code>)."
-          : `With a password, stored as ${secret("ota_password")}: the Device Builder runs ESPHome ${esc(
-              o.esphome_version || "?",
-            )}, before 2026.9.0 brought OTA encryption.`,
+          ? this._markup("Encrypted with the API key ({setting}).", { setting: "<code>ota: encryption:</code>" })
+          : this._markup("With a password, stored as {secret}: the Device Builder runs ESPHome {version}, before 2026.9.0 brought OTA encryption.", {
+              secret: secret("ota_password"),
+              version: esc(o.esphome_version || "?"),
+            }),
       ]);
     else if (a.otaPassword)
       rows.push([
         "OTA updates",
-        `With your password, stored as ${secret(
-          "ota_password",
-        )}. The first update installs with it; from the update after, they are encrypted with the API key.`,
+        this._markup("With your password, stored as {secret}. The first update installs with it; from the update after, they are encrypted with the API key.", {
+          secret: secret("ota_password"),
+        }),
       ]);
     else if (d.api_key)
-      rows.push(["OTA updates", "No password. From the update after the first one, they are encrypted with the API key."]);
-    else rows.push(["OTA updates", "No password and no key: not protected."]);
+      rows.push(["OTA updates", this._text("No password. From the update after the first one, they are encrypted with the API key.")]);
+    else rows.push(["OTA updates", this._text("No password and no key: not protected.")]);
     const missing = o.missing_secrets || [];
+    const reload = `<button class="btn text" data-action="wz-reload" ${a.loading ? "disabled" : ""}>${this._text("check again")}</button>`;
     rows.push([
       "Wi-Fi",
       missing.length
-        ? `<span class="bad">secrets.yaml has no ${esc(missing.join(", "))}.</span> Add ${
-            missing.length === 1 ? "it" : "them"
-          } in the Device Builder (Secrets), then <button class="btn text" data-action="wz-reload" ${
-            a.loading ? "disabled" : ""
-          }>check again</button>.`
-        : "From the shared <code>wifi_ssid</code>, <code>wifi_password</code> and <code>wifi_ap_password</code> secrets.",
+        ? `<span class="bad">${this._text("secrets.yaml has no {secrets}.", { secrets: missing.join(", ") })}</span> ${
+            this._markup("Add {pronoun} in the Device Builder (Secrets), then {button}.", {
+              pronoun: this._text(missing.length === 1 ? "it" : "them"),
+              button: reload,
+            })
+          }`
+        : this._markup("From the shared {ssid}, {password} and {fallback} secrets.", {
+            ssid: "<code>wifi_ssid</code>",
+            password: "<code>wifi_password</code>",
+            fallback: "<code>wifi_ap_password</code>",
+          }),
     ]);
+    const file = `<code>${esc(name)}.yaml</code>`;
+    const channel = this._text(CHANNEL_LABELS[a.channel] || a.channel);
     rows.push([
       "Config",
       a.variant === "custom"
-        ? `<code>${esc(name)}.yaml</code>: a custom config for board ${esc(a.custom.board)}, RX ${esc(
-            a.custom.rx_pin,
-          )}, TX ${esc(a.custom.tx_pin)}, channel ${esc(a.channel)}. Never rewritten.`
-        : `<code>${esc(name)}.yaml</code> from <code>${esc(this._wzTemplateFile())}</code>, channel ${esc(
-            a.channel,
-          )}. Every update rewrites it from the newest template, keeping name, secrets and channel.`,
+        ? this._markup("{file}: a custom config for board {board}, RX {rx}, TX {tx}, channel {channel}. Never rewritten.", {
+            file,
+            channel,
+            board: esc(a.custom.board),
+            rx: esc(a.custom.rx_pin),
+            tx: esc(a.custom.tx_pin),
+          })
+        : this._markup("{file} from {template}, channel {channel}. Every update rewrites it from the newest template, keeping name, secrets and channel.", {
+            file,
+            channel,
+            template: `<code>${esc(this._wzTemplateFile())}</code>`,
+          }),
     ]);
     return `${this._wzHead(
-      "What gets written",
-      "Only secret names are read, never values; a secret that exists is never overwritten; the config is created, never replaced.",
-    )}<dl class="wz-dl">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
+      this._text("What gets written"),
+      this._text("Only secret names are read, never values; a secret that exists is never overwritten; the config is created, never replaced."),
+    )}<dl class="wz-dl">${rows.map(([k, v]) => `<dt>${this._text(k)}</dt><dd>${v}</dd>`).join("")}</dl>`;
   }
 
   _wzCreateScreen() {
@@ -2254,31 +2407,32 @@ class LevoitEsphomePanel extends HTMLElement {
     const name = this._wzName();
     const m = this._wzModel();
     return `${this._wzHead(
-      "Create the config",
-      `${esc(m.title)} · ${esc(this._wzEspTitle())} · ${esc(name)} · ${esc(CHANNEL_LABELS[a.channel] || a.channel)}`,
+      this._text("Create the config"),
+      `${esc(m.title)} · ${esc(this._wzEspTitle())} · ${esc(name)} · ${this._text(CHANNEL_LABELS[a.channel] || a.channel)}`,
     )}
-      <p>Create <code>${esc(name)}.yaml</code> and its secrets in the ESPHome Device Builder now. ${
-        a.existing
-          ? "Then install it over the air, here or later with Update."
-          : "Then it is compiled here, and you flash it once over USB from the Device Builder; after that, updates come over the air."
-      }</p>${a.createError ? `<p class="bad">${esc(a.createError)}</p>` : ""}`;
+      <p>${this._markup("Create {file} and its secrets in the ESPHome Device Builder now. {next}", {
+        file: `<code>${esc(name)}.yaml</code>`,
+        next: a.existing
+          ? this._text("Then install it over the air, here or later with Update.")
+          : this._text("Then it is compiled here, and you flash it once over USB from the Device Builder; after that, updates come over the air."),
+      })}</p>${a.createError ? `<p class="bad">${this._text(a.createError)}</p>` : ""}`;
   }
 
   // the buttons under the steps after Create: no way back, the config exists
   _wzAfterNav() {
     const a = this._add;
-    const leave = `<button class="btn" data-action="navigate" data-path="${esc(this._base)}/config" title="The integration carries on: a new config is listed as Not flashed yet until its ESP connects">Updates &amp; config</button>`;
+    const leave = `<button class="btn" data-action="navigate" data-path="${esc(this._base)}/config" title="${this._text("The integration carries on: a new config is listed as Not flashed yet until its ESP connects")}">${this._text("Updates & config")}</button>`;
     let main = "";
     if (a.step === "build")
       main = a.buildError
-        ? `<button class="btn primary" data-action="wz-compile" ${a.building ? "disabled" : ""}>Compile again</button>`
-        : `<button class="btn primary" data-action="wz-next" ${this._wzCanProceed("build") ? "" : "disabled"}>Next</button>`;
+        ? `<button class="btn primary" data-action="wz-compile" ${a.building ? "disabled" : ""}>${this._text("Compile again")}</button>`
+        : `<button class="btn primary" data-action="wz-next" ${this._wzCanProceed("build") ? "" : "disabled"}>${this._text("Next")}</button>`;
     else if (a.step === "flash")
-      main = `<button class="btn primary" data-action="wz-next">It is flashed</button>`;
+      main = `<button class="btn primary" data-action="wz-next">${this._text("It is flashed")}</button>`;
     else if (a.step === "install")
       main = `<button class="btn primary" data-action="wz-install" ${
         a.building || !this._wzTarget() ? "disabled" : ""
-      }>${a.building ? `<span class="spinner light"></span> Installing…` : a.buildError ? "Try again" : "Install over the air"}</button>`;
+      }>${a.building ? `<span class="spinner light"></span> ${this._text("Installing…")}` : a.buildError ? this._text("Try again") : this._text("Install over the air")}</button>`;
     return `<div class="wz-nav">${leave}${main}</div>`;
   }
 
@@ -2288,13 +2442,13 @@ class LevoitEsphomePanel extends HTMLElement {
     const name = a.created.name;
     const d = this._wzTarget();
     if (!d)
-      return `<p class="muted"><span class="spinner"></span> Waiting for the Device Builder to list <code>${esc(
-        a.created.configuration,
-      )}</code>…</p>`;
+      return `<p class="muted"><span class="spinner"></span> ${this._markup("Waiting for the Device Builder to list {file}…", {
+        file: `<code>${esc(a.created.configuration)}</code>`,
+      })}</p>`;
     if (!a.buildStarted) return "";
     const steps = d.build && (a.building || a.buildOk || a.buildError) ? this._stepsList(d.build) : "";
     const log = d.has_build_log
-      ? `<button class="btn" data-action="log" data-name="${esc(name)}">${a.building ? "Show the output" : "Log"}</button>`
+      ? `<button class="btn" data-action="log" data-name="${esc(name)}">${a.building ? this._text("Show the output") : this._text("Log")}</button>`
       : "";
     let line = "";
     if (a.building && !steps) line = `<p class="muted"><span class="spinner"></span> Starting the build…</p>`;
@@ -2308,8 +2462,8 @@ class LevoitEsphomePanel extends HTMLElement {
   _wzBuildScreen() {
     const a = this._add;
     return `${this._wzHead(
-      `Compile ${esc(a.created.configuration)}`,
-      "The Device Builder builds the firmware once now, so a problem shows up before the flash. The first build of a new ESP takes a few minutes; the flash after it is quick, it reuses this build.",
+      this._text("Compile {file}", { file: a.created.configuration }),
+      this._text("The Device Builder builds the firmware once now, so a problem shows up before the flash. The first build of a new ESP takes a few minutes; the flash after it is quick, it reuses this build."),
     )}${this._wzBuildStatus(false)}`;
   }
 
@@ -2320,42 +2474,51 @@ class LevoitEsphomePanel extends HTMLElement {
     const variant = this._wzVariant();
     const folder = (this._wzTemplateFile() || "").split("/")[1] || "";
     const wiring = folder
-      ? `<a href="${DEVICES_URL}${esc(folder)}" target="_blank" rel="noreferrer">wiring and flashing notes</a>`
-      : "wiring and flashing notes";
+      ? `<a href="${DEVICES_URL}${esc(folder)}" target="_blank" rel="noreferrer">${this._text("wiring and flashing notes")}</a>`
+      : this._text("wiring and flashing notes");
     const how =
       variant?.variant === "original"
-        ? `The original ESP is flashed with a USB-serial adapter wired to the module; the ${wiring} show where.`
-        : `Connect the ESP to this computer with a USB data cable; the ${wiring} have the details.`;
+        ? this._markup("The original ESP is flashed with a USB-serial adapter wired to the module; the {link} show where.", { link: wiring })
+        : this._markup("Connect the ESP to this computer with a USB data cable; the {link} have the details.", { link: wiring });
     return `${this._wzHead(
-      "Flash it over USB",
-      "A new ESP gets its first firmware over USB; every update after that comes over the air. The ESPHome Device Builder flashes it from the browser: Chrome or Edge, with Home Assistant opened over HTTPS or on this computer.",
+      this._text("Flash it over USB"),
+      this._text("A new ESP gets its first firmware over USB; every update after that comes over the air. The ESPHome Device Builder flashes it from the browser: Chrome or Edge, with Home Assistant opened over HTTPS or on this computer."),
     )}
       <ol class="wz-howto">
         <li>${how}</li>
-        <li>Open the Device Builder, find <code>${esc(c.configuration)}</code>, choose <b>Install</b>, then <b>Plug into this computer</b>, and pick the serial port. The compile from the step before makes this quick.</li>
-        <li>When it is done, put the ESP back in the purifier and power it on. It joins your Wi-Fi.</li>
+        <li>${this._markup("Open the Device Builder, find {file}, choose {install}, then {plugIn}, and pick the serial port. The compile from the step before makes this quick.", {
+          file: `<code>${esc(c.configuration)}</code>`,
+          install: "<b>Install</b>",
+          plugIn: "<b>Plug into this computer</b>",
+        })}</li>
+        <li>${this._text("When it is done, put the ESP back in the purifier and power it on. It joins your Wi-Fi.")}</li>
       </ol>
       <div class="wz-actions">${
         builderUrl
-          ? `<a class="btn primary" href="${esc(builderUrl)}" target="_blank" rel="noreferrer">Open Device Builder</a>`
+          ? `<a class="btn primary" href="${esc(builderUrl)}" target="_blank" rel="noreferrer">${this._text("Open Device Builder")}</a>`
           : ""
       }</div>
-      <p class="muted"><span class="spinner"></span> Looking for <code>${esc(c.name)}.local</code>: this page goes on by itself once the device is there.</p>`;
+      <p class="muted"><span class="spinner"></span> ${this._markup("Looking for {host}: this page goes on by itself once the device is there.", { host: `<code>${esc(c.name)}.local</code>` })}</p>`;
   }
 
   _wzConnectScreen() {
     const c = this._add.created;
     return `${this._wzHead(
-      `Waiting for ${esc(c.name)}`,
-      "The integration looks for the device every 30 seconds and adds it to Home Assistant's ESPHome integration with its key: there is no discovered device to confirm.",
+      this._text("Waiting for {name}", { name: c.name }),
+      this._text("The integration looks for the device every 30 seconds and adds it to Home Assistant's ESPHome integration with its key: there is no discovered device to confirm."),
     )}
-      <p class="muted"><span class="spinner"></span> Looking for <code>${esc(c.name)}.local</code>…</p>
+      <p class="muted"><span class="spinner"></span> ${this._markup("Looking for {host}…", { host: `<code>${esc(c.name)}.local</code>` })}</p>
       <ul class="wz-howto">
-        <li>Not there after a minute or two? It must be powered and on the same network as Home Assistant.</li>
-        <li>When it cannot join the Wi-Fi of the <code>wifi_ssid</code> secret, it opens a hotspot of its own (password: the <code>wifi_ap_password</code> secret) to set the Wi-Fi.</li>
-        <li>Its log in the Device Builder (<b>Logs</b>, over USB) shows what it does.</li>
+        <li>${this._text("Not there after a minute or two? It must be powered and on the same network as Home Assistant.")}</li>
+        <li>${this._markup("When it cannot join the Wi-Fi of the {ssid} secret, it opens a hotspot of its own (password: the {password} secret) to set the Wi-Fi.", {
+          ssid: "<code>wifi_ssid</code>",
+          password: "<code>wifi_ap_password</code>",
+        })}</li>
+        <li>${this._markup("Its log in the Device Builder ({logs}, over USB) shows what it does.", { logs: "<b>Logs</b>" })}</li>
       </ul>
-      <p class="hint">You can leave this page: until it connects it is listed as <i>Not flashed yet</i> on Updates &amp; config, and it is added as soon as it is there.</p>`;
+      <p class="hint">${this._markup("You can leave this page: until it connects it is listed as {status} on Updates & config, and it is added as soon as it is there.", {
+        status: `<i>${this._text("Not flashed yet")}</i>`,
+      })}</p>`;
   }
 
   _wzInstallScreen() {
@@ -2364,16 +2527,16 @@ class LevoitEsphomePanel extends HTMLElement {
     const d = this._wzExisting();
     const title = d?.title || c.name;
     let first = "";
-    if (a.otaPassword) first = "This upload uses the OTA password you entered. Right after it, the config switches to OTA encrypted with the API key, for the updates after.";
-    else if (d?.api_key) first = "This upload goes without an OTA password. Right after it, the config switches to OTA encrypted with the API key, for the updates after.";
+    if (a.otaPassword) first = this._t("This upload uses the OTA password you entered. Right after it, the config switches to OTA encrypted with the API key, for the updates after.");
+    else if (d?.api_key) first = this._t("This upload goes without an OTA password. Right after it, the config switches to OTA encrypted with the API key, for the updates after.");
     return `${this._wzHead(
-      `Install on ${esc(title)}`,
-      `Compiles <code>${esc(c.configuration)}</code> in the Device Builder and uploads it over the air, as Update does. ${
-        c.custom ? "" : "The template config is refreshed from the newest template first."
-      }`,
+      this._text("Install on {device}", { device: title }),
+      `${this._markup("Compiles {file} in the Device Builder and uploads it over the air, as Update does.", {
+        file: `<code>${esc(c.configuration)}</code>`,
+      })}${c.custom ? "" : ` ${this._text("The template config is refreshed from the newest template first.")}`}`,
     )}${first ? `<p>${esc(first)}</p>` : ""}${
       !a.buildStarted && this._wzTarget()
-        ? `<p class="hint wz-pad">The device restarts at the end; it is back after a few seconds. You can also leave this and install it later with Update.</p>`
+        ? `<p class="hint wz-pad">${this._text("The device restarts at the end; it is back after a few seconds. You can also leave this and install it later with Update.")}</p>`
         : ""
     }${this._wzBuildStatus(true)}`;
   }
@@ -2392,11 +2555,11 @@ class LevoitEsphomePanel extends HTMLElement {
       m?.content,
       "xl",
     )}<span class="wz-done-check">${icon("check")}</span></div>
-      <h2>${c.existing ? `${esc(c.name)} installed` : `${esc(c.name)} is online`}</h2>${text}
+      <h2>${this._text(c.existing ? "{name} installed" : "{name} is online", { name: c.name })}</h2>${text}
       <div class="wz-nav center">
-        <button class="btn primary" data-action="navigate" data-path="${esc(path)}">Open the device</button>
-        <button class="btn" data-action="navigate" data-path="${esc(this._base)}/config">Updates &amp; config</button>
-        <button class="btn" data-action="wz-restart">Add another device</button>
+        <button class="btn primary" data-action="navigate" data-path="${esc(path)}">${this._text("Open the device")}</button>
+        <button class="btn" data-action="navigate" data-path="${esc(this._base)}/config">${this._text("Updates & config")}</button>
+        <button class="btn" data-action="wz-restart">${this._text("Add another device")}</button>
       </div></div>`;
   }
 
@@ -2418,9 +2581,9 @@ class LevoitEsphomePanel extends HTMLElement {
       )
       .join("");
     const waiting = pending.length
-      ? `<div class="muted overview-note">${pending.length} device${pending.length === 1 ? "" : "s"} not flashed yet: see <a href="${esc(
+      ? `<div class="muted overview-note">${this._text(pending.length === 1 ? "{count} device not flashed yet: see" : "{count} devices not flashed yet: see", { count: pending.length })} <a href="${esc(
           this._base,
-        )}/config" data-action="navigate" data-path="${esc(this._base)}/config">Updates &amp; config</a></div>`
+        )}/config" data-action="navigate" data-path="${esc(this._base)}/config">${this._text("Updates & config")}</a></div>`
       : "";
     return `${this._overviewSummary(devices)}${cards}${waiting}`;
   }
@@ -2454,16 +2617,16 @@ class LevoitEsphomePanel extends HTMLElement {
     }
     if (!running && !off && !offline) return "";
     const counts = [
-      `<b>${running} running</b>`,
-      `${off} off`,
-      offline ? `<span class="bad">${offline} offline</span>` : "",
+      `<b>${this._text("{count} running", { count: running })}</b>`,
+      this._t("{count} off", { count: off }),
+      offline ? `<span class="bad">${this._text("{count} offline", { count: offline })}</span>` : "",
     ].filter(Boolean);
     // only worth a mention when the air is not good (above the WHO day limit)
     const air =
       worst && worst.value > 15
-        ? `<span>Worst air: <a href="${esc(this._devicePath(worst.d.name))}" data-action="navigate" data-path="${esc(
+        ? `<span>${this._text("Worst air:")} <a href="${esc(this._devicePath(worst.d.name))}" data-action="navigate" data-path="${esc(
             this._devicePath(worst.d.name),
-          )}">${esc(worst.d.title)}</a> · PM2.5 ${esc(formatNumber(Math.round(worst.value)))}${
+          )}">${esc(worst.d.title)}</a> · PM2.5 ${esc(this._formatNumber(Math.round(worst.value)))}${
             worst.unit ? ` ${esc(worst.unit)}` : ""
           }</span>`
         : "";
@@ -2473,6 +2636,11 @@ class LevoitEsphomePanel extends HTMLElement {
   _isOffline(d, fan) {
     return d.online === false || (fan && !this._usable(fan) && fan.state !== "off");
   }
+
+
+
+
+
 
   // a device's state for a controls key, from the subscription's mapping
   _dstate(d, key) {
@@ -2494,6 +2662,15 @@ class LevoitEsphomePanel extends HTMLElement {
     return this._dstate(d, "fan.fan") || this._dstate(d, "fan.humidifier");
   }
 
+  _mcuIssue(d) {
+    if (!d) return "";
+    if (d.controls?.["binary_sensor.mcu_connection"] &&
+        this._dstate(d, "binary_sensor.mcu_connection")?.state !== "on")
+      return this._t("MCU disconnected");
+    if (this._dstate(d, "binary_sensor.mcu_fault")?.state === "on") return this._t("MCU fault");
+    return "";
+  }
+
   _deviceCard(d) {
     const fan = this._dfan(d);
     const on = fan?.state === "on";
@@ -2503,17 +2680,16 @@ class LevoitEsphomePanel extends HTMLElement {
     const level = on ? Math.round((Number(a.percentage) || 0) / step) : 0;
     const offline = this._isOffline(d, fan);
     // speed buttons and the mode dropdown; picking either turns it on too
-    const dis = offline ? "disabled" : "";
+    const issue = this._mcuIssue(d);
+    const dis = offline || issue ? "disabled" : "";
     const presets = a.preset_modes || [];
     const current = on && presets.includes(a.preset_mode) ? a.preset_mode : "";
     const modeSelect =
       fan && presets.length
-        ? `<select class="mode-select" data-action="none" data-preset="${esc(fan.entity_id)}" aria-label="Mode of ${esc(
-            d.title,
-          )}" ${dis}>${
-            current ? "" : `<option value="" selected disabled>${on ? "Mode" : "Off"}</option>`
+        ? `<select class="mode-select" data-action="none" data-preset="${esc(fan.entity_id)}" aria-label="${this._text("Mode of {device}", { device: d.title })}" ${dis}>${
+            current ? "" : `<option value="" selected disabled>${this._text(on ? "Mode" : "Off")}</option>`
           }${presets
-            .map((m) => `<option value="${esc(m)}"${m === current ? " selected" : ""}>${esc(m)}</option>`)
+            .map((m) => `<option value="${esc(m)}"${m === current ? " selected" : ""}>${this._text(m)}</option>`)
             .join("")}</select>`
         : "";
     const speedButtons = fan
@@ -2547,7 +2723,7 @@ class LevoitEsphomePanel extends HTMLElement {
       const st = this._dstate(d, key);
       if (!st) return "";
       const ok = this._usable(st) && !offline;
-      const value = ok ? formatNumber(Math.round(parseFloat(st.state))) : "—";
+      const value = ok ? this._formatNumber(Math.round(parseFloat(st.state))) : "—";
       const unit = ok ? st.attributes.unit_of_measurement || "" : "";
       // the unit goes with the label, so the number always fits the tile
       return `<div class="dc-stat"><div class="dc-val">${esc(value)}${
@@ -2563,8 +2739,8 @@ class LevoitEsphomePanel extends HTMLElement {
       stat("number.humidity_target", "Target"),
     ].join("");
     const power = fan
-      ? `<button class="power small${on ? " on" : ""}" aria-label="${on ? `Turn ${esc(d.title)} off` : `Turn ${esc(d.title)} on`}" title="${
-          on ? "Turn off" : "Turn on"
+      ? `<button class="power small${on ? " on" : ""}" aria-label="${this._text(on ? "Turn {device} off" : "Turn {device} on", { device: d.title })}" title="${
+          this._text(on ? "Turn off" : "Turn on")
         }" ${dis} ${this._svc("fan", on ? "turn_off" : "turn_on", fan.entity_id)}>${icon("power")}</button>`
       : "";
     // under the name: model and filter; a line below: timer, update, offline and group
@@ -2580,6 +2756,7 @@ class LevoitEsphomePanel extends HTMLElement {
         : "";
     const water = offline ? "" : this._water(d);
     const flags = [
+      issue ? `<span class="chip warning">${esc(issue)}</span>` : "",
       water ? `<span class="chip warning">${water}</span>` : "",
       timerLeft > 0 && on && !offline ? `<span class="chip info">Off in ${esc(formatMinutes(timerLeft))}</span>` : "",
       d.update_available && !offline
@@ -2622,7 +2799,7 @@ class LevoitEsphomePanel extends HTMLElement {
           // the Devices cards and device pages show a group's status: render
           // them when that changed, not on every reading
           const sig = JSON.stringify(
-            (data.groups || []).map((g) => [
+            this._listedGroups().map((g) => [
               g.id,
               g.name,
               g.enabled,
@@ -2630,6 +2807,12 @@ class LevoitEsphomePanel extends HTMLElement {
               g.state?.status,
               g.state?.level,
               g.state?.reason,
+              g.humidifiers,
+              g.humidity_control?.sensors,
+              g.humidity_control?.target,
+              g.humidity_control?.combine,
+              this._view === "groupdetail" && g.id === this._detailId && g.humidity_control?.sensors?.length > 1
+                ? g.state?.humidity?.[0]?.value : null,
               (g.state?.members || []).map((m) => [m.entity_id, m.in_control, m.paused_until]),
             ]),
           );
@@ -2649,12 +2832,51 @@ class LevoitEsphomePanel extends HTMLElement {
     }
   }
 
-  _groupsPath(rest = "") {
-    return `${this._base}/groups${rest ? `/${rest}` : ""}`;
+  _groupsPath(rest = "", automation = this._automation) {
+    return `${this._base}/${automation ? "automations" : "groups"}${rest ? `/${rest}` : ""}`;
+  }
+
+  _listedGroups() {
+    return (this._automation ? this._groups?.automations : this._groups?.groups) || [];
+  }
+
+  _groupPurifiers() {
+    const purifiers = this._groups?.purifiers || [];
+    if (!this._automation) return purifiers;
+    const humidifiers = new Set((this._groups?.humidifiers || []).map((device) => device.entity_id));
+    return purifiers.filter((p) => !humidifiers.has(p.entity_id))
+      .map((p) => ({ ...p, group_id: p.automation_group_id }));
+  }
+
+  _validGroupMembers(purifiers, humidifiers) {
+    return this._automation ? purifiers + humidifiers > 0 : purifiers >= 2;
   }
 
   _purifier(entityId) {
-    return (this._groups?.purifiers || []).find((p) => p.entity_id === entityId) || null;
+    return this._groupPurifiers().find((p) => p.entity_id === entityId) || null;
+  }
+
+  _groupHumidifiers(group) {
+    const known = this._groups?.humidifiers || [];
+    return (group.humidifiers || []).map((id) =>
+      known.find((device) => device.entity_id === id) || { entity_id: id, title: id },
+    );
+  }
+
+  _humidityEntities(group) {
+    return [...(group.humidity_control?.sensors || []), ...this._groupHumidifiers(group)
+      .flatMap(({ entity_id, humidity, required_on = [], required_off = [] }) =>
+        [entity_id, humidity, ...required_on, ...required_off])].filter(Boolean);
+  }
+
+  _humidityValue(entityId) {
+    const state = this._hass?.states?.[entityId]?.state;
+    const value = state?.trim() ? Number(state) : NaN;
+    return Number.isFinite(value) && value >= 0 && value <= 100 ? `${this._formatNumber(value)} %` : "—";
+  }
+
+  _groupHumidityTarget(group) {
+    return `${this._formatNumber(group.humidity_control?.target ?? HUMIDITY_CONTROL_DEFAULTS.target)} %`;
   }
 
   _areaName(areaId) {
@@ -2670,33 +2892,33 @@ class LevoitEsphomePanel extends HTMLElement {
   // (its level 4) and of the Everest Air (its Turbo preset, 3 speeds + Turbo) is Turbo
   _speedLabel(p, n) {
     const turbo = p?.model === "ELEVA300X" || p?.model === "EVERESTAIR";
-    return turbo && n === 4 && (p.speeds || 4) === 4 ? "Turbo" : String(n);
+    return turbo && n === 4 && (p.speeds || 4) === 4 ? this._t("Turbo") : String(n);
   }
 
   // a member's step as the group editor names it: Off, Sleep or its speed
   _stepLabel(p, step) {
-    if (step === "off") return "Off";
-    if (step === "sleep") return "Sleep";
+    if (step === "off") return this._t("Off");
+    if (step === "sleep") return this._t("Sleep");
     return step == null ? "—" : this._speedLabel(p, step);
   }
 
   // what a member does right now: Off, Manual · 3, Auto, Offline
   _memberState(entityId, member) {
-    if (this._offline(entityId)) return "Offline";
-    if (member?.paused_until) return `Changed by hand · until ${this._time(member.paused_until)}`;
+    if (this._offline(entityId)) return this._t("Offline");
+    if (member?.paused_until) return this._t("Changed by hand · until {time}", { time: this._time(member.paused_until) });
     const st = this._hass.states[entityId];
-    if (st.state !== "on") return "Off";
+    if (st.state !== "on") return this._t("Off");
     const preset = st.attributes.preset_mode;
     if ((st.attributes.preset_modes || []).length && preset && preset !== "Manual") return preset;
     const step = Number(st.attributes.percentage_step) || 25;
     const n = Math.round((Number(st.attributes.percentage) || 0) / step);
-    return `Manual · ${this._speedLabel(this._purifier(entityId), n)}`;
+    return this._t("Manual · {speed}", { speed: this._speedLabel(this._purifier(entityId), n) });
   }
 
   _levelBars(level, max) {
     const bars = Array.from({ length: max }, (_, i) => `<i${i < level ? ' class="f"' : ""}></i>`).join("");
     return `<span class="lvl" role="img" aria-label="${
-      level ? `Level ${level} of ${max}` : "Not controlling"
+      level ? this._t("Level {level} of {max}", { level, max }) : this._t("Not controlling")
     }">${bars}</span>`;
   }
 
@@ -2709,7 +2931,7 @@ class LevoitEsphomePanel extends HTMLElement {
 
   // change a group's settings: one field, or several as an object
   async _setGroup(id, field, value) {
-    const g = (this._groups?.groups || []).find((x) => x.id === id);
+    const g = this._listedGroups().find((x) => x.id === id);
     if (!g) return;
     const changes = typeof field === "object" ? field : { [field]: value };
     try {
@@ -2733,28 +2955,35 @@ class LevoitEsphomePanel extends HTMLElement {
   _groupsView() {
     if (this._groupsError)
       return `<div class="card empty"><p class="bad">${esc(this._groupsError)}</p>
-        <button class="btn" data-action="groups-retry">Try again</button></div>`;
-    if (!this._groups) return `<div class="card empty"><span class="spinner"></span> Loading…</div>`;
-    const { groups, purifiers } = this._groups;
+        <button class="btn" data-action="groups-retry">${this._text("Try again")}</button></div>`;
+    if (!this._groups) return `<div class="card empty"><span class="spinner"></span> ${this._text("Loading…")}</div>`;
+    const groups = this._listedGroups();
+    const purifiers = this._groupPurifiers();
+    const canCreate = this._validGroupMembers(purifiers.length, this._groups.humidifiers?.length || 0);
+    const intro = this._automation
+      ? "Group devices to view their air quality and humidity together."
+      : "A group watches shared air sensors and sets the speed of all its purifiers together. Each purifier can be in one group.";
     const head = `<div class="page-head">
-        <span class="muted grp-intro">A group watches shared air sensors and sets the speed of all its purifiers together. Each purifier can be in one group.</span>
+        <span class="muted grp-intro">${this._text(intro)}</span>
         <span class="spacer"></span>
         <button class="btn primary" data-action="navigate" data-path="${esc(this._groupsPath("new"))}" ${
-          purifiers.length < 2 ? "disabled" : ""
-        }>${icon("plus")}New group</button>
+          canCreate ? "" : "disabled"
+        }>${icon("plus")}${this._text("New group")}</button>
       </div>`;
     const body = groups.length
       ? `<div class="groups">${groups.map((g) => this._groupCard(g)).join("")}</div>`
       : `<div class="card empty">
           <div class="big-icon">${icon("purifier")}</div>
-          <p>No purifier groups yet.</p>
+          <p>${this._text(this._automation ? "No automations yet." : "No purifier groups yet.")}</p>
           <p class="muted">${
-            purifiers.length < 2
-              ? "A group needs at least 2 purifiers with this integration."
-              : "Put purifiers that share a room in a group: the worst air sensor sets the speed of all of them."
+            this._automation
+              ? this._t(canCreate ? "Add a purifier or humidifier to get started." : "No supported devices found.")
+              : this._t(canCreate
+                  ? "Put purifiers that share a room in a group: the worst air sensor sets the speed of all of them."
+                  : "A group needs at least 2 purifiers with this integration.")
           }</p>
         </div>`;
-    return `${head}${body}${this._suggestions()}`;
+    return `${head}${body}${this._automation ? "" : this._suggestions()}`;
   }
 
   // the group the purifier with this fan entity is in
@@ -2767,14 +2996,14 @@ class LevoitEsphomePanel extends HTMLElement {
     const st = g.state || {};
     const level = st.level || 0;
     const [kind, text] = !g.enabled
-      ? ["paused", "Paused"]
+      ? ["paused", this._t("Paused")]
       : g.mode === "manual"
-        ? ["act", `Manual · level ${level} of 4`]
+        ? ["act", this._t("Manual · level {level} of 4", { level })]
         : level > 0
-          ? ["act", `Auto · level ${level} of 4`]
+          ? ["act", this._t("Auto · level {level} of 4", { level })]
           : st.status === "no_sensors"
-            ? ["warn", "No sensor values"]
-            : ["watch", "Auto · watching"];
+            ? ["warn", this._t("No sensor values")]
+            : ["watch", this._t("Auto · watching")];
     return `<span class="pill ${kind}"><i></i>${esc(text)}</span>`;
   }
 
@@ -2784,8 +3013,8 @@ class LevoitEsphomePanel extends HTMLElement {
     if (g.mode === "manual") return "All purifiers follow the speed you set";
     if ((st.level || 0) > 0) return st.reason || "";
     if (st.status === "no_sensors")
-      return g.sensors.length ? "None of its sensors has a value right now" : "No air sensors: add one in the editor";
-    return "Waiting for sensor values · purifiers run on their own";
+      return g.sensors.length ? this._t("None of its sensors has a value right now") : this._t("No air sensors: add one in the editor");
+    return this._t("Waiting for sensor values · purifiers run on their own");
   }
 
   // Devices card: the group the purifier is in, tinted while the group runs it
@@ -2796,7 +3025,7 @@ class LevoitEsphomePanel extends HTMLElement {
     const path = this._groupsPath(encodeURIComponent(g.id));
     return `<button class="chip group-chip${active ? " act" : ""}" data-action="navigate" data-path="${esc(
       path,
-    )}" title="${esc(`Purifier group ${g.name}${active ? ": in control" : ""}`)}">${icon("group")}${esc(g.name)}</button>`;
+    )}" title="${esc(this._t("Purifier group {name}{status}", { name: g.name, status: active ? this._t(": in control") : "" }))}">${icon("group")}${esc(g.name)}</button>`;
   }
 
   // device page: which group runs this purifier, and what a change here does
@@ -2808,24 +3037,25 @@ class LevoitEsphomePanel extends HTMLElement {
     const note = !g.enabled
       ? ""
       : member?.paused_until
-        ? `Changed by hand: the group leaves this purifier alone until ${this._time(member.paused_until)}.`
+        ? this._t("Changed by hand: the group leaves this purifier alone until {time}.", { time: this._time(member.paused_until) })
         : g.respect_manual
-          ? `Changing mode or speed here pauses the group for this purifier for ${g.manual_pause_min} minutes.`
-          : "The group sets mode and speed again after a change here.";
+          ? this._t("Changing mode or speed here pauses the group for this purifier for {minutes} minutes.", { minutes: g.manual_pause_min })
+          : this._t("The group sets mode and speed again after a change here.");
     const path = this._groupsPath(encodeURIComponent(g.id));
     return `<div class="card group-banner">
       <span class="gb-icon">${icon("group")}</span>
       <div class="gb-text">
-        <div class="gb-title"><span>In the group <b>${esc(g.name)}</b></span>${this._groupPill(g)}</div>
+        <div class="gb-title"><span>${this._text("In the group")} <b>${esc(g.name)}</b></span>${this._groupPill(g)}</div>
         <div class="gb-reason">${esc(this._groupReason(g))}</div>
         ${note ? `<div class="hint">${esc(note)}</div>` : ""}
       </div>
-      <button class="btn" data-action="navigate" data-path="${esc(path)}">Open group</button>
+      <button class="btn" data-action="navigate" data-path="${esc(path)}">${this._text("Open group")}</button>
     </div>`;
   }
 
   _groupCard(g) {
     const st = g.state || {};
+    const humidityOnly = this._automation && !g.members.length;
     const on = g.enabled;
     const manual = g.mode === "manual";
     const level = st.level || 0;
@@ -2838,16 +3068,16 @@ class LevoitEsphomePanel extends HTMLElement {
         label,
       )}</button>`;
     const modes = [
-      ["auto", "Auto"],
-      ["manual", "Manual"],
+      ["auto", this._t("Auto")],
+      ["manual", this._t("Manual")],
     ]
       .map(([k, l]) => seg("mode", k, l, g.mode === k))
       .join("");
     const speeds = manual
-      ? `<div class="segs" role="group" aria-label="Speed for ${esc(g.name)}">${Array.from({ length: max }, (_, i) =>
+      ? `<div class="segs" role="group" aria-label="${this._text("Speed for {name}", { name: g.name })}">${Array.from({ length: max }, (_, i) =>
           seg("manual_level", i + 1, String(i + 1), g.manual_level === i + 1),
         ).join("")}</div>`
-      : `<span class="hint">Speed follows the sensors</span>`;
+      : `<span class="hint">${this._text("Speed follows the sensors")}</span>`;
     const members = (st.members || g.members.map((m) => ({ entity_id: m })))
       .map((m) => {
         const p = this._purifier(m.entity_id);
@@ -2859,29 +3089,35 @@ class LevoitEsphomePanel extends HTMLElement {
     const counts = {};
     for (const s of g.sensors) counts[s.type] = (counts[s.type] || 0) + 1;
     const chips = SENSOR_TYPES.filter((t) => counts[t])
-      .map((t) => `<span class="chip">${esc(SENSOR_TYPE_INFO[t].label)} ×${counts[t]}</span>`)
+      .map((t) => `<span class="chip">${this._text(SENSOR_TYPE_INFO[t].label)} ×${counts[t]}</span>`)
       .join("");
+    const targets = this._groupHumidifiers(g)
+      .map((device) => `<span class="chip">${this._text("{device} · target humidity {value}", {
+        device: device.title, value: this._groupHumidityTarget(g),
+      })}</span>`).join("");
     const path = this._groupsPath(encodeURIComponent(g.id));
     const area = this._areaName(g.area_id);
+    const count = humidityOnly ? g.humidifiers.length : g.members.length;
+    const memberLabel = humidityOnly
+      ? this._t(count === 1 ? "{count} humidifier" : "{count} humidifiers", { count })
+      : this._t(count === 1 ? "{count} purifier" : "{count} purifiers", { count });
     return `<div class="card gcard">
       <div class="gc-head">
         <div class="gc-title">
           <a class="gc-name" href="${esc(path)}" data-action="navigate" data-path="${esc(path)}">${esc(g.name)}</a>
-          <div class="hint">${g.members.length} purifiers${area ? ` · ${esc(area)}` : ""}</div>
+          <div class="hint">${esc(memberLabel)}${area ? ` · ${esc(area)}` : ""}</div>
         </div>
-        <button class="switch${on ? " on" : ""}" role="switch" aria-checked="${on}" aria-label="Group control for ${esc(
-          g.name,
-        )}" data-action="group-set" data-id="${id}" data-field="enabled" data-value="${!on}"><span></span></button>
+        ${humidityOnly ? "" : `<button class="switch${on ? " on" : ""}" role="switch" aria-checked="${on}" aria-label="${this._text("Group control for {name}", { name: g.name })}" data-action="group-set" data-id="${id}" data-field="enabled" data-value="${!on}"><span></span></button>`}
       </div>
-      <div class="gc-status">
+      ${humidityOnly ? "" : `<div class="gc-status">
         <div>${this._groupPill(g)}<div class="gc-reason">${esc(this._groupReason(g))}</div></div>
         ${this._levelBars(active ? level : 0, max)}
       </div>
-      <div class="gc-mode"><div class="segs" role="group" aria-label="Mode for ${esc(g.name)}">${modes}</div>${speeds}</div>
-      <div class="gc-members">${members}</div>
-      <div class="gc-foot">${chips}<button class="btn text" data-action="navigate" data-path="${esc(
+      <div class="gc-mode"><div class="segs" role="group" aria-label="${this._text("Mode for {name}", { name: g.name })}">${modes}</div>${speeds}</div>
+      <div class="gc-members">${members}</div>`}
+      <div class="gc-foot">${humidityOnly ? "" : chips}${targets}<button class="btn text" data-action="navigate" data-path="${esc(
         this._groupsPath(`${encodeURIComponent(g.id)}/edit`),
-      )}">Edit</button></div>
+      )}">${this._text("Edit")}</button></div>
     </div>`;
   }
 
@@ -2899,20 +3135,20 @@ class LevoitEsphomePanel extends HTMLElement {
           <div class="sug-text">
             <div class="sug-name">${esc(this._areaName(area) || area)}</div>
             <div class="hint">${esc(
-              list.map((p) => p.title + (this._offline(p.entity_id) ? " (offline)" : "")).join(", "),
+              list.map((p) => p.title + (this._offline(p.entity_id) ? this._t(" (offline)") : "")).join(", "),
             )}</div>
           </div>
-          <button class="btn text" data-action="sug-dismiss" data-area="${esc(area)}">Dismiss</button>
+          <button class="btn text" data-action="sug-dismiss" data-area="${esc(area)}">${this._text("Dismiss")}</button>
           <button class="btn" data-action="navigate" data-path="${esc(
             this._groupsPath(`new/${encodeURIComponent(area)}`),
-          )}">Create group</button>
+          )}">${this._text("Create group")}</button>
         </div>`,
       )
       .join("");
     if (!cards) return "";
     return `<div class="sug-wrap">
-      <h2>Suggested from your rooms</h2>
-      <div class="hint">Rooms in Home Assistant with 2 or more purifiers that aren't in a group yet.</div>
+      <h2>${this._text("Suggested from your rooms")}</h2>
+      <div class="hint">${this._text("Rooms in Home Assistant with 2 or more purifiers that aren't in a group yet.")}</div>
       ${cards}
     </div>`;
   }
@@ -2920,7 +3156,7 @@ class LevoitEsphomePanel extends HTMLElement {
   // --- group page ------------------------------------------------------------------
 
   _detailGroup() {
-    return (this._groups?.groups || []).find((g) => g.id === this._detailId) || null;
+    return this._listedGroups().find((g) => g.id === this._detailId) || null;
   }
 
   // a sensor's name: the purifier it belongs to, else its own
@@ -2932,12 +3168,12 @@ class LevoitEsphomePanel extends HTMLElement {
   _groupDetail() {
     if (this._groupsError)
       return `<div class="card empty"><p class="bad">${esc(this._groupsError)}</p>
-        <button class="btn" data-action="groups-retry">Try again</button></div>`;
-    if (!this._groups) return `<div class="card empty"><span class="spinner"></span> Loading…</div>`;
+        <button class="btn" data-action="groups-retry">${this._text("Try again")}</button></div>`;
+    if (!this._groups) return `<div class="card empty"><span class="spinner"></span> ${this._text("Loading…")}</div>`;
     const g = this._detailGroup();
     if (!g)
-      return `<div class="card empty"><p>This group no longer exists.</p>
-        <button class="btn" data-action="navigate" data-path="${esc(this._groupsPath())}">All groups</button></div>`;
+      return `<div class="card empty"><p>${this._text("This group no longer exists.")}</p>
+        <button class="btn" data-action="navigate" data-path="${esc(this._groupsPath())}">${this._text("All groups")}</button></div>`;
     if (!this._history && !this._historyLoading && !this._historyError && this._historySeries().length)
       Promise.resolve().then(() => this._loadHistory());
     const st = g.state || {};
@@ -2949,8 +3185,8 @@ class LevoitEsphomePanel extends HTMLElement {
 
     // power, mode and level
     const modes = [
-      ["auto", "Auto"],
-      ["manual", "Manual"],
+      ["auto", this._t("Auto")],
+      ["manual", this._t("Manual")],
     ]
       .map(
         ([k, l]) =>
@@ -2959,123 +3195,145 @@ class LevoitEsphomePanel extends HTMLElement {
       .join("");
     const levels = GROUP_LEVELS.map((n) => {
       const current = on && (manual ? g.manual_level === n : level === n);
-      return `<button class="seg${current ? " on" : ""}" aria-pressed="${current}" ${dis} aria-label="Level ${n}" title="Run every purifier at level ${n} (Manual)" data-action="group-level" data-id="${id}" data-value="${n}">${n}</button>`;
+      return `<button class="seg${current ? " on" : ""}" aria-pressed="${current}" ${dis} aria-label="${this._text("Level {level}", { level: n })}" title="${this._text("Run every purifier at level {level} (Manual)", { level: n })}" data-action="group-level" data-id="${id}" data-value="${n}">${n}</button>`;
     }).join("");
     const title = !on
-      ? "Off"
+      ? this._t("Off")
       : manual
-        ? `Manual · Level ${g.manual_level}`
+        ? this._t("Manual · Level {level}", { level: g.manual_level })
         : level
-          ? `Auto · Level ${level}`
-          : "Auto · not controlling";
+          ? this._t("Auto · Level {level}", { level })
+          : this._t("Auto · not controlling");
     const sub = !on
       ? "Group is off · its purifiers are off"
       : manual
-        ? "All purifiers follow this level"
+        ? this._t("All purifiers follow this level")
         : level
-          ? `${AQI_WORDS[level]} · ${st.reason || ""}`
+          ? `${this._t(AQI_WORDS[level])} · ${st.reason || ""}`
           : this._groupReason(g);
 
     // tiles: the combined value of each sensor type, and the total CADR
-    const values = st.values || {};
+    const humidityOnly = this._automation && !g.members.length;
+    const values = humidityOnly ? {} : st.values || {};
     const cap = (text) => text.charAt(0).toUpperCase() + text.slice(1);
     const tiles = SENSOR_TYPES.filter((t) => values[t]).map((t) => {
       const v = values[t];
       const n = v.sensors.length;
       return {
         label: SENSOR_TYPE_INFO[t].label,
-        value: t === "aqi" ? formatNumber(Math.round(v.value * 10) / 10) : formatNumber(Math.round(v.value)),
-        unit: t === "aqi" ? AQI_WORDS[v.level] : "µg/m³",
-        note: n > 1 ? `${cap(COMBINE_WORDS[v.how] || "highest")} of ${n}` : this._sensorOwner(v.sensors[0]),
+        value: t === "aqi" ? this._formatNumber(Math.round(v.value * 10) / 10) : this._formatNumber(Math.round(v.value)),
+        unit: t === "aqi" ? this._t(AQI_WORDS[v.level]) : "µg/m³",
+        note: n > 1 ? this._t("{method} of {count}", { method: cap(this._t(COMBINE_WORDS[v.how] || "highest")), count: n }) : this._sensorOwner(v.sensors[0]),
         dot: `q${v.level}`,
       };
     });
-    if (st.cadr?.sensors?.length)
+    if (!humidityOnly && st.cadr?.sensors?.length)
       tiles.push({
-        label: "CADR now",
-        value: st.cadr.value == null ? "—" : formatNumber(Math.round(st.cadr.value)),
+        label: this._t("CADR now"),
+        value: st.cadr.value == null ? "—" : this._formatNumber(Math.round(st.cadr.value)),
         unit: "m³/h",
-        note: `Total of ${st.cadr.sensors.length}`,
+        note: this._t("Total of {count}", { count: st.cadr.sensors.length }),
         dot: "cadr",
       });
+    const humidifiers = this._groupHumidifiers(g);
+    const sources = g.humidity_control?.sensors || [];
+    if (humidifiers.length && sources.length) {
+      const sensor = sources[0];
+      const aggregate = st.humidity?.[0]?.value;
+      tiles.push({
+        label: this._t("Reference humidity"),
+        value: sources.length === 1 ? this._humidityValue(sensor)
+          : aggregate == null ? "—" : `${this._formatNumber(aggregate)} %`,
+        note: sources.length === 1 ? this._hass?.states?.[sensor]?.attributes?.friendly_name || sensor
+          : this._t("{method} of {count}", { method: this._t(COMBINE_WORDS[g.humidity_control.combine]), count: sources.length }),
+      });
+    }
+    for (const device of humidifiers) {
+      tiles.push({
+        label: this._t("Target humidity"),
+        value: this._groupHumidityTarget(g),
+        note: `${device.title} · ${this._t("Current humidity: {value}", { value: this._humidityValue(device.humidity) })}`,
+      });
+    }
     const tileHtml = tiles.length
       ? `<div class="gd-tiles">${tiles
           .map(
             (t) => `<div class="gd-tile"><div class="gd-tl">${esc(t.label)}</div>
               <div class="gd-tv"><b>${esc(t.value)}</b><span>${esc(t.unit || "")}</span></div>
-              <div class="gd-tn"><i class="gd-dot ${t.dot}"></i>${esc(t.note)}</div></div>`,
+              <div class="gd-tn" title="${esc(t.note)}">${t.dot ? `<i class="gd-dot ${t.dot}"></i>` : ""}${esc(t.note)}</div></div>`,
           )
           .join("")}</div>`
-      : `<div class="hint">No sensor values yet</div>`;
+      : `<div class="hint">${this._text("No sensor values yet")}</div>`;
     const controls = `<div class="card gd-controls">
-      <div class="gd-main">
-        <button class="gd-power${on ? " on" : ""}" role="switch" aria-checked="${on}" aria-label="Group control" data-action="group-set" data-id="${id}" data-field="enabled" data-value="${!on}">${icon(
+      ${humidityOnly ? "" : `<div class="gd-main">
+        <button class="gd-power${on ? " on" : ""}" role="switch" aria-checked="${on}" aria-label="${this._text("Group control")}" data-action="group-set" data-id="${id}" data-field="enabled" data-value="${!on}">${icon(
           "power",
         )}</button>
         <div class="gd-state">
           <div class="gd-title"><span>${esc(title)}</span></div>
           <div class="hint">${esc(sub)}</div>
-          <div class="gd-segs"><div class="segs" role="group" aria-label="Group mode">${modes}</div>
-            <div class="segs" role="group" aria-label="Group level">${levels}</div></div>
+          <div class="gd-segs"><div class="segs" role="group" aria-label="${this._text("Group mode")}">${modes}</div>
+            <div class="segs" role="group" aria-label="${this._text("Group level")}">${levels}</div></div>
         </div>
-      </div>
+      </div>`}
       ${tileHtml}
     </div>`;
 
     // history of the group's own sensors
     const history = this._historyCard();
     const historyNote = history
-      ? `<div class="hint gd-note">Values are the group's combined readings, as set per sensor type in the editor; CADR is the total of its purifiers (right axis); the strip shows the group's level.</div>`
+      ? `<div class="hint gd-note">${this._text("Values are the group's combined readings, as set per sensor type in the editor; CADR is the total of its purifiers (right axis); the strip shows the group's level.")}</div>`
       : "";
 
-    // the purifiers
     const levelOf = st.air_quality_levels || {};
     let online = 0;
     let running = 0;
-    const rows = g.members
-      .map((m) => {
-        const p = this._purifier(m);
-        const d = p ? this._device(p.name) : null;
-        const member = (st.members || []).find((x) => x.entity_id === m);
-        const offline = this._offline(m);
-        const isOn = this._hass?.states?.[m]?.state === "on";
-        if (!offline) online += 1;
-        if (isOn) running += 1;
-        const pill = offline ? "warn" : on && member?.in_control ? "act" : isOn ? "watch" : "paused";
-        const chips = (p?.sensors || [])
-          .map((s) => {
-            const lvl = levelOf[s.entity_id];
-            return `<span class="chip gd-chip"><i class="gd-dot${lvl ? ` q${lvl}` : ""}"></i>${esc(
-              SENSOR_TYPE_INFO[s.type]?.label || s.type,
-            )} <b>${esc(this._sensorValue(s.entity_id, s.type))}</b></span>`;
-          })
-          .join("");
-        const name = p?.title || m;
-        const link = p?.name
-          ? `<a class="gd-name" href="${esc(this._devicePath(p.name))}" data-action="navigate" data-path="${esc(
-              this._devicePath(p.name),
-            )}">${esc(name)}</a>`
-          : `<span class="gd-name">${esc(name)}</span>`;
-        return `<div class="gd-row">
-          ${deviceTile(p?.model, p?.photo_url)}
-          <div class="gd-who">${link}<div class="gd-meta"><span class="pill ${pill}"><i></i>${esc(
-            this._memberState(m, member),
-          )}</span><span class="hint">${esc(p?.model || "")}</span></div></div>
-          <div class="gd-chips">${chips}</div>
-          <div class="gd-filter">${d ? this._filter(d) : ""}</div>
-        </div>`;
-      })
-      .join("");
-    const purifiers = `<div class="card gd-card gd-wide">
-      <div class="gd-head"><h2>Purifiers</h2><span class="hint">${online} online · ${running} running</span></div>
-      ${rows}
+    const deviceRow = (entityId, device, { member, humidifier = false, chips = "", filter = "" } = {}) => {
+      const offline = this._offline(entityId);
+      const isOn = this._hass?.states?.[entityId]?.state === "on";
+      if (!offline) online += 1;
+      if (isOn) running += 1;
+      const pill = offline ? "warn" : on && member?.in_control ? "act" : isOn ? "watch" : "paused";
+      const status = humidifier
+        ? this._t(offline ? "Offline" : isOn ? "On" : "Off")
+        : this._memberState(entityId, member);
+      const name = device?.title || entityId;
+      const path = device?.name ? this._devicePath(device.name) : null;
+      const link = path
+        ? `<a class="gd-name" href="${esc(path)}" data-action="navigate" data-path="${esc(path)}">${esc(name)}</a>`
+        : `<span class="gd-name">${esc(name)}</span>`;
+      return `<div class="gd-row">
+        <span class="dev-tile">${deviceImage(device?.model)}</span>
+        <div class="gd-who">${link}<div class="gd-meta"><span class="pill ${pill}"><i></i>${this._text(status)}</span>
+          <span class="hint">${esc(device?.model || "")}</span></div></div>
+        <div class="gd-chips">${chips}</div>
+        <div class="gd-filter">${filter}</div>
+      </div>`;
+    };
+    const purifierRows = g.members.map((entityId) => {
+      const purifier = this._purifier(entityId);
+      const device = purifier ? this._device(purifier.name) : null;
+      const member = (st.members || []).find((item) => item.entity_id === entityId);
+      const chips = (purifier?.sensors || []).map((s) => {
+        const level = levelOf[s.entity_id];
+        return `<span class="chip gd-chip"><i class="gd-dot${level ? ` q${level}` : ""}"></i>${esc(
+          SENSOR_TYPE_INFO[s.type]?.label || s.type,
+        )} <b>${esc(this._sensorValue(s.entity_id, s.type))}</b></span>`;
+      }).join("");
+      return deviceRow(entityId, purifier, { member, chips, filter: device ? this._filter(device) : "" });
+    });
+    const humidifierRows = humidifiers
+      .map((device) => deviceRow(device.entity_id, device, { humidifier: true }));
+    const devices = `<div class="card gd-card gd-wide">
+      <div class="gd-head"><h2>${this._text(this._automation ? "Devices" : "Purifiers")}</h2><span class="hint">${this._text("{online} online · {running} running", { online, running })}</span></div>
+      ${purifierRows.join("")}${humidifierRows.join("")}
     </div>`;
 
     // sensors added in the editor, not part of a purifier
-    const extra = g.sensors.filter((s) => s.source === "manual");
+    const extra = humidityOnly ? [] : g.sensors.filter((s) => s.source === "manual");
     const extras = extra.length
       ? `<div class="card gd-card gd-side">
-          <div class="gd-head"><div><h2>Additional sensors</h2><div class="hint">Not part of a purifier, added in the editor</div></div></div>
+          <div class="gd-head"><div><h2>${this._text("Additional sensors")}</h2><div class="hint">${this._text("Not part of a purifier, added in the editor")}</div></div></div>
           ${extra
             .map((s) => {
               const lvl = levelOf[s.entity_id];
@@ -3089,7 +3347,7 @@ class LevoitEsphomePanel extends HTMLElement {
             .join("")}
         </div>`
       : "";
-    return `<div class="gd">${controls}${history}${historyNote}<div class="gd-cols">${purifiers}${extras}</div></div>`;
+    return `<div class="gd">${controls}${history}${historyNote}<div class="gd-cols">${devices}${extras}</div></div>`;
   }
 
   // --- group editor ----------------------------------------------------------------
@@ -3102,21 +3360,30 @@ class LevoitEsphomePanel extends HTMLElement {
     if (key === "new" || key.startsWith("new/")) {
       const area = key.slice(4) || null;
       draft = JSON.parse(JSON.stringify(GROUP_DEFAULTS));
+      if (this._automation) {
+        draft.kind = "automation";
+        draft.enabled = false;
+      }
       if (area) {
         draft.area_id = area;
         draft.name = this._areaName(area);
-        draft.members = this._groups.purifiers
+        draft.members = this._groupPurifiers()
           .filter((p) => p.area_id === area && !p.group_id)
           .map((p) => p.entity_id);
       }
     } else {
-      const g = this._groups.groups.find((x) => x.id === key);
+      const g = this._listedGroups().find((x) => x.id === key);
       if (!g) {
         this._edit = { missing: true };
         return;
       }
       const { state, entities, ...rest } = g;
       draft = JSON.parse(JSON.stringify(rest));
+    }
+    if (this._automation) {
+      const { sensor, ...humidity } = draft.humidity_control || {};
+      draft.humidity_control = { ...HUMIDITY_CONTROL_DEFAULTS, sensors: sensor ? [sensor] : [], ...humidity,
+        target: humidity.target ?? HUMIDITY_CONTROL_DEFAULTS.target };
     }
     this._edit = { draft, addOpen: false, saving: false, preview: null, previewError: null, previewSeq: 0 };
     this._schedulePreview(0);
@@ -3132,7 +3399,15 @@ class LevoitEsphomePanel extends HTMLElement {
   _setDraft(field, value) {
     const d = this._edit.draft;
     this._setPath(d, field, value);
+    if (this._automation && field === "members" && !this._draftMembers().length) {
+      this._edit.addOpen = false;
+    }
+    if (field === "humidifiers" && !value.length && d.humidity_control) {
+      d.humidity_control.enabled = false;
+      if (this._edit.addOpen === "humidity") this._edit.addOpen = false;
+    }
     if (field === "area_id" && !d.name.trim()) d.name = this._areaName(value);
+    this._edit.previewSeq += 1;
     this._schedulePreview();
     this._render();
   }
@@ -3175,15 +3450,15 @@ class LevoitEsphomePanel extends HTMLElement {
     if (!this._usable(st)) return "offline";
     const v = parseFloat(st.state);
     if (!Number.isFinite(v)) return st.state;
-    if (type === "aqi") return AQI_WORDS[aqiLevel(v)] || formatNumber(Math.round(v));
+    if (type === "aqi") return this._t(AQI_WORDS[aqiLevel(v)]) || this._formatNumber(Math.round(v));
     const unit = st.attributes.unit_of_measurement;
-    return `${formatNumber(Math.round(v))}${unit ? ` ${unit}` : ""}`;
+    return `${this._formatNumber(Math.round(v))}${unit ? ` ${unit}` : ""}`;
   }
 
   _thresholdError() {
     const t = this._edit.draft.thresholds;
     const bad = THRESHOLD_TYPES.find((k) => t[k].some((v, i) => !Number.isFinite(v) || (i && v < t[k][i - 1])));
-    return bad ? `${SENSOR_TYPE_INFO[bad].label}: each level must start at or above the one before` : "";
+    return bad ? this._t("{sensor}: each level must start at or above the one before", { sensor: SENSOR_TYPE_INFO[bad].label }) : "";
   }
 
   // the thresholds of a type with handle i moved to slider position u (0-1),
@@ -3202,6 +3477,7 @@ class LevoitEsphomePanel extends HTMLElement {
       ...d,
       id: d.id || undefined,
       members: this._draftMembers(),
+      humidifiers: d.humidifiers || [],
       sensors: d.sensors.filter((s) => s.source === "manual"),
     };
   }
@@ -3235,14 +3511,14 @@ class LevoitEsphomePanel extends HTMLElement {
     if (!e?.draft || e.saving) return;
     const d = e.draft;
     if (!d.name.trim()) {
-      this._toast("Give the group a name");
+      this._toast(this._t("Give the group a name"));
       return;
     }
     e.saving = true;
     this._render();
     try {
       await this._hass.callWS({ type: "levoit_esphome/groups/save", group: this._draftPayload() });
-      this._toast(`${d.name.trim()} saved`);
+      this._toast(this._t("{name} saved", { name: d.name.trim() }));
       this._edit = null;
       this._navigate(this._groupsPath());
     } catch (err) {
@@ -3259,7 +3535,7 @@ class LevoitEsphomePanel extends HTMLElement {
     if (!d?.id) return;
     try {
       await this._hass.callWS({ type: "levoit_esphome/groups/apply", group_id: d.id });
-      this._toast(`${d.name.trim() || "Group"}: applied to the purifiers`);
+      this._toast(this._t(this._automation ? "{name}: saved settings applied" : "{name}: applied to the purifiers", { name: d.name.trim() || this._t("Group") }));
     } catch (err) {
       this._toast(`${err.message || err}`);
     }
@@ -3268,7 +3544,7 @@ class LevoitEsphomePanel extends HTMLElement {
   async _deleteEdit() {
     const d = this._edit?.draft;
     if (!d?.id) return;
-    if (!confirm(`Delete the group ${d.name}?\n\nIts purifiers keep running as they are.`)) return;
+    if (!confirm(this._t("Delete the group {name}?\n\nIts purifiers keep running as they are.", { name: d.name }))) return;
     try {
       await this._hass.callWS({ type: "levoit_esphome/groups/delete", group_id: d.id });
       this._edit = null;
@@ -3285,9 +3561,9 @@ class LevoitEsphomePanel extends HTMLElement {
     )}" data-action="ed-set" data-field="${field}" data-value="${!on}"><span></span></button>`;
   }
 
-  _edNumber(field, label, { min = 0, step = "1" } = {}) {
+  _edNumber(field, label, { min = 0, max, step = "1" } = {}) {
     const value = field.split(".").reduce((o, k) => o?.[k], this._edit.draft);
-    return `<input class="num" type="number" min="${min}" step="${step}" value="${esc(value)}" data-ed-field="${field}" aria-label="${esc(
+    return `<input class="num" type="number" min="${min}"${max == null ? "" : ` max="${max}"`} step="${step}" value="${esc(value)}" data-ed-field="${field}" aria-label="${esc(
       label,
     )}">`;
   }
@@ -3303,181 +3579,412 @@ class LevoitEsphomePanel extends HTMLElement {
       .join("")}</div>`;
   }
 
-  _groupEditor() {
-    if (this._groupsError)
-      return `<div class="card empty"><p class="bad">${esc(this._groupsError)}</p>
-        <button class="btn" data-action="groups-retry">Try again</button></div>`;
-    if (!this._groups) return `<div class="card empty"><span class="spinner"></span> Loading…</div>`;
-    this._ensureEdit();
-    const e = this._edit;
-    if (e.missing)
-      return `<div class="card empty"><p>This group no longer exists.</p>
-        <button class="btn" data-action="navigate" data-path="${esc(this._groupsPath())}">All groups</button></div>`;
-    const d = e.draft;
-    const manual = d.mode === "manual";
-    const autoOnly = manual ? `<span class="tag">Used in Auto only</span>` : "";
-    const levels = GROUP_LEVELS;
-
-    // General
-    const areas = Object.values(this._hass?.areas || {}).sort((a, b) => a.name.localeCompare(b.name));
-    const areaOptions = `<option value="">No room</option>${areas
-      .map(
-        (a) =>
-          `<option value="${esc(a.area_id)}"${a.area_id === d.area_id ? " selected" : ""}>${esc(a.name)}</option>`,
-      )
-      .join("")}`;
-    const general = `<div class="card section">
-      <div class="sec-head"><h2>General</h2></div>
-      <div class="ged-fields">
-        <label class="field">Name<input class="inp" type="text" data-ed-field="name" value="${esc(d.name)}" placeholder="Living room"></label>
-        <label class="field">Room (Home Assistant area)<select class="inp" data-ed-field="area_id">${areaOptions}</select></label>
-      </div>
-      ${this._setting(
-        "Mode",
-        manual ? "You pick one speed; every purifier follows it" : "The sensors pick the speed",
-        `<div class="ged-modes">${this._edSegs(
-          "mode",
-          [
-            ["auto", "Auto"],
-            ["manual", "Manual"],
-          ],
-          d.mode,
-          "Group mode",
-        )}${
-          manual
-            ? this._edSegs(
-                "manual_level",
-                levels.map((n) => [n, String(n)]),
-                d.manual_level,
-                "Group speed",
-              )
-            : ""
-        }</div>`,
-      )}
-      ${this._setting("Group control", "When off, the group turns its purifiers off", this._edSwitch("enabled", "Group control"))}
-    </div>`;
-
-    // Purifiers
-    const chosen = new Set(this._draftMembers());
-    const rows = this._groups.purifiers
-      .map((p) => {
-        const other = p.group_id && p.group_id !== d.id;
-        const tags = [];
-        if (other)
-          tags.push(["", `In ${this._groups.groups.find((g) => g.id === p.group_id)?.name || "a group"}`]);
-        else if (d.area_id && p.area_id === d.area_id) tags.push(["sug", "In this room"]);
-        else if (p.area_id) tags.push(["", this._areaName(p.area_id)]);
-        if (this._offline(p.entity_id)) tags.push(["err", "Offline"]);
-        const sub = `${p.model || "Levoit"} · ${p.speeds} speeds${p.sensors.length ? "" : " · no air sensor"}`;
-        return `<label class="mem${other ? " dis" : ""}">
-          <input type="checkbox" data-member="${esc(p.entity_id)}" ${chosen.has(p.entity_id) ? "checked" : ""} ${
-            other ? "disabled" : ""
-          } aria-label="${esc(p.title)}">
-          ${deviceTile(p.model, p.photo_url)}
-          <span class="mem-text"><span class="mem-name">${esc(p.title)}</span><span class="hint">${esc(sub)}</span></span>
-          <span class="tags">${tags
-            .filter(([, label]) => label)
-            .map(([kind, label]) => `<span class="tag ${kind}">${esc(label)}</span>`)
-            .join("")}</span>
-        </label>`;
-      })
-      .join("");
-    const count = chosen.size;
-    const purifiers = `<div class="card section">
-      <div class="sec-head"><div><h2>Purifiers</h2><div class="hint">Purifiers in ${esc(
-        this._areaName(d.area_id) || "the group's room",
-      )} are suggested; you can add any purifier.</div></div>
-        <span class="tag ${count < 2 ? "err" : "sug"}">${count} selected${count < 2 ? " · pick at least 2" : ""}</span></div>
-      ${rows}
-      <div class="mem dis"><input type="checkbox" disabled aria-label="Other fans"><span class="dev-tile">${icon(
-        "fan",
-      )}</span><span class="mem-text"><span class="mem-name">Other fans</span><span class="hint">Any Home Assistant fan entity</span></span><span class="tags"><span class="tag">Coming later</span></span></div>
-    </div>`;
-
-    // Air quality sensors
-    const shown = this._draftSensors();
-    const shownIds = new Set(shown.map((s) => s.entity_id));
-    const typeRows = SENSOR_TYPES.map((t) => {
-      const chips = shown
-        .filter((s) => s.type === t)
-        .map(
-          (s) => `<span class="schip"><span>${esc(s.label)}</span><b>${esc(this._sensorValue(s.entity_id, t))}</b>
-            <button data-action="ed-remove-sensor" data-entity="${esc(s.entity_id)}" aria-label="Remove ${esc(
-              s.label,
-            )} ${esc(SENSOR_TYPE_INFO[t].label)}">${icon("close")}</button></span>`,
-        )
-        .join("");
-      const several = shown.filter((s) => s.type === t).length > 1;
-      const how = d.combine?.[t] || "max";
-      const combine = several
-        ? `<label class="combine"><span class="hint">Combine</span><select class="inp sm" data-combine="${t}" aria-label="Combine the ${esc(
-            SENSOR_TYPE_INFO[t].label,
-          )} sensors">${COMBINE_OPTIONS.map(
-            ([value, label]) => `<option value="${value}"${value === how ? " selected" : ""}>${label}</option>`,
-          ).join("")}</select></label>`
-        : "";
-      return `<div class="stype"><div class="stype-label">${esc(SENSOR_TYPE_INFO[t].label)}<div class="hint">${esc(
-        SENSOR_TYPE_INFO[t].unit,
-      )}</div></div><div class="stype-chips">${chips || `<span class="hint">None: this type is not used</span>`}</div>${combine}</div>`;
-    }).join("");
-    const removed = [];
-    const removedIds = new Set(d.removed_sensors);
-    const knownTypes = {};
-    for (const p of this._groups.purifiers) for (const s of p.sensors) knownTypes[s.entity_id] = s.type;
-    for (const m of this._draftMembers()) {
-      const p = this._purifier(m);
-      for (const s of p.sensors) if (removedIds.has(s.entity_id)) removed.push({ ...s, label: p.title });
+  _humidityControlError() {
+    const settings = this._edit.draft.humidity_control;
+    if (!this._edit.draft.humidifiers?.length || !settings) return "";
+    const { start_below: start, medium_below: medium, high_below: high, stop_minutes: stop } = settings;
+    if (![start, medium, high, stop].every(Number.isInteger) || start < 1 || start > 30
+        || medium < 1 || medium > 40 || high < 1 || high > 50 || stop < 0 || stop > 30) {
+      return this._t("Enter a whole number within the range for each humidity rule.");
     }
-    const extras = Object.values(this._hass?.states || {})
-      .filter((st) => {
-        const dc = st.attributes.device_class;
-        return (
-          st.entity_id.startsWith("sensor.") &&
-          (dc === "pm1" || dc === "pm25" || dc === "pm10" || knownTypes[st.entity_id]) &&
-          !shownIds.has(st.entity_id) &&
-          !removedIds.has(st.entity_id)
-        );
-      })
-      .map((st) => ({
-        entity_id: st.entity_id,
-        type: knownTypes[st.entity_id] || st.attributes.device_class,
-        label: st.attributes.friendly_name || st.entity_id,
-      }))
-      .sort((a, b) => a.label.localeCompare(b.label))
-      .slice(0, 40);
-    const menu = e.addOpen
-      ? `<div class="menu" role="menu">${
-          removed.length
-            ? `<div class="mh">From this group's purifiers</div>${removed
+    return start > medium || medium > high || high > settings.target
+      ? this._t("Humidity thresholds must rise from start to high mist.")
+      : "";
+  }
+
+  _humidifierMist(member) {
+    const s = this._edit.draft.humidity_control;
+    return s.member_mist[member] || [s.low_mist, s.medium_mist, s.high_mist];
+  }
+
+  _humidityMistRange(member, limit, value) {
+    let [low, , high] = this._humidifierMist(member);
+    if (limit === "low") {
+      low = value;
+      high = Math.max(high, low);
+    } else {
+      high = value;
+      low = Math.min(low, high);
+    }
+    return [low, Math.ceil((low + high) / 2), high];
+  }
+
+  _draftHumiditySensors() {
+    const draft = this._edit.draft;
+    const explicit = draft.humidity_control.sensors;
+    return explicit.length ? explicit
+      : [...new Set(this._groupHumidifiers(draft).map((device) => device.humidity).filter(Boolean))];
+  }
+
+  _humidityPoints(s) {
+    return [s.target - s.high_below, s.target - s.medium_below, s.target - s.start_below, s.target];
+  }
+
+  _humidityAt(index, value) {
+    const s = this._edit.draft.humidity_control;
+    const points = this._humidityPoints(s);
+    const [high, medium, low, target] = points;
+    if (index === 3) {
+      const nextTarget = Math.max(40, Math.min(80, value));
+      // Keep the thresholds where they are while valid. Move them together
+      // if the new target would cross a threshold or exceed a band limit.
+      const limit = Math.max(low + 1, Math.min(low + 30, medium + 40, high + 50, nextTarget));
+      const shift = nextTarget - limit;
+      for (let i = 0; i < 3; i++) points[i] = Math.max(0, points[i] + shift);
+      points[3] = nextTarget;
+    } else {
+      const [min, max] = [
+        [Math.max(0, target - 50), medium],
+        [Math.max(high, target - 40), low],
+        [Math.max(medium, target - 30), target - 1],
+      ][index];
+      points[index] = Math.max(min, Math.min(max, value));
+    }
+    const [newHigh, newMedium, newLow, newTarget] = points;
+    return { ...s, target: newTarget, start_below: newTarget - newLow,
+      medium_below: newTarget - newMedium, high_below: newTarget - newHigh };
+  }
+
+  _humidityTrack(points) {
+    const colors = ["--lv-q4", "--lv-q3", "--lv-q2", "--lv-q1", "--lv-track"];
+    const positions = [0, ...points, 100];
+    return `linear-gradient(90deg, ${colors.map((color, i) => `var(${color}) ${positions[i]}% ${positions[i + 1]}%`).join(", ")})`;
+  }
+
+  _humidityLabelPositions(points) {
+    // Keep the labels legible even when two handles share the same position.
+    const gap = 0.08;
+    const positions = points.map((v, i) => Math.min(1 - (points.length - 1 - i) * gap, v / 100));
+    for (let i = 1; i < positions.length; i++) positions[i] = Math.max(positions[i], positions[i - 1] + gap);
+    return positions.map(sliderPosition);
+  }
+
+  _showHumidityPoints(input, settings) {
+    const scale = input.closest(".humidity-scale");
+    const points = this._humidityPoints(settings);
+    const labels = this._humidityLabelPositions(points);
+    scale.querySelector(".trk").style.background = this._humidityTrack(points);
+    points.forEach((value, index) => {
+      const label = scale.querySelector(`[data-humidity-label="${index}"]`);
+      const thumb = scale.querySelector(`[data-humidity-point="${index}"]`);
+      label.style.left = labels[index];
+      label.textContent = this._formatNumber(value);
+      thumb.value = value;
+      thumb.setAttribute("aria-valuetext", `${this._formatNumber(value)} %`);
+    });
+  }
+
+  _humiditySlider(settings) {
+    const labels = ["High mist starts at", "Medium mist starts at", "Humidification starts at", "Target humidity"];
+    const points = this._humidityPoints(settings);
+    const positions = this._humidityLabelPositions(points);
+    const thumbs = points.map((value, index) =>
+      `<span class="mv" data-humidity-label="${index}" style="left:${positions[index]}">${esc(this._formatNumber(value))}</span>
+      <input type="range" min="0" max="100" step="1" value="${value}" data-humidity-point="${index}"
+        aria-label="${this._text(labels[index])}" aria-valuetext="${esc(this._formatNumber(value))} %">`
+    ).join("");
+    const ticks = [0, 20, 40, 60, 80, 100].map((value) =>
+      `<span class="mt" style="left:${sliderPosition(value / 100)}">${value}</span>`).join("");
+    const key = (index, color, label) => `<button class="lg humidity-key" data-action="ed-humidity-point" data-point="${index}"><i class="${color}"></i>${label}</button>`;
+    const legend = HUMIDITY_BANDS.map((band, i) => key(2 - i, `q${i + 2}`,
+      `${i + 1} · ${this._text(band)}`)).join("") + key(3, "q1", this._text("Target humidity"));
+    return `<div class="lgs">${legend}</div><div class="th-row">
+      <div class="stype-label">${this._text("Humidity")}<div class="hint">%</div></div>
+      <div class="ms humidity-scale"><div class="trk" style="background:${this._humidityTrack(points)}"></div>
+      ${thumbs}${ticks}</div></div>`;
+  }
+
+  _humidityControlEditor() {
+    const draft = this._edit.draft;
+    const settings = draft.humidity_control;
+    const members = this._groupHumidifiers(draft);
+    const states = this._hass?.states || {};
+    const known = (this._groups.humidifiers || []).map((device) => device.humidity).filter(Boolean);
+    const candidates = new Set([...known, ...Object.keys(states).filter((id) =>
+      id.startsWith("sensor.") && states[id].attributes?.device_class === "humidity"
+    )]);
+    const builtIn = new Map(members.filter((device) => device.humidity).map(({ humidity, title }) => [humidity, title]));
+    const name = (id) => builtIn.get(id) || states[id]?.attributes?.friendly_name || id;
+    const open = this._edit.addOpen === "humidity";
+    const shown = this._draftHumiditySensors();
+    const chips = shown.map((id) => `<span class="schip"><span>${esc(name(id))}</span><b>${esc(this._humidityValue(id))}</b>${
+      settings.sensors.length || shown.length > 1
+        ? `<button data-action="ed-humidity-sensor" data-entity="${esc(id)}" data-remove aria-label="${this._text("Remove sensor {sensor}", { sensor: name(id) })}">${icon("close")}</button>`
+        : ""
+    }</span>`).join("");
+    const remaining = [...candidates].filter((id) => !shown.includes(id)).sort((a, b) => name(a).localeCompare(name(b)));
+    const menuItem = (id) => `<button role="menuitem" data-action="ed-humidity-sensor" data-entity="${esc(id)}">
+      <span>${esc(name(id))}</span><span class="hint">${esc(this._humidityValue(id))}</span></button>`;
+    const restored = remaining.filter((id) => builtIn.has(id));
+    const extras = remaining.filter((id) => !builtIn.has(id));
+    const menu = open ? `<div class="menu" role="menu">${restored.length
+      ? `<div class="mh">${this._text("From this group’s humidifiers")}</div>${restored.map(menuItem).join("")}` : ""}
+      <div class="mh">${this._text("Other Home Assistant sensors")}</div>${extras.length
+        ? extras.map(menuItem).join("")
+        : `<div class="hint menu-empty">${this._text("No other humidity sensors")}</div>`}</div>` : "";
+    const explicit = settings.sensors.length;
+    const combine = shown.length > 1 ? `<label class="combine"><span class="hint">${this._text("Combine")}</span>
+      <select class="inp sm" data-humidity-combine aria-label="${this._text("Combine the humidity sensors")}">${explicit
+        ? "" : `<option selected disabled>${this._text("Per device")}</option>`}${COMBINE_OPTIONS.map(([value, label]) =>
+          `<option value="${value}"${explicit && value === settings.combine ? " selected" : ""}>${this._text(value === "min" ? "Worst sensor" : label)}</option>`).join("")}</select></label>` : "";
+    const sensors = this._sensorEditorRow({
+      label: this._t("Humidity"), unit: "%", chips, combine,
+      picker: this._sensorPicker("humidity", this._t("Add humidity sensor"), menu), typed: true,
+    });
+    const mistGrid = this._humidityMistGrid(members, settings);
+    const turnOn = this._t("Turn humidifiers on when needed");
+    const stop = this._t("Minutes at or above the target");
+    const problem = this._humidityControlError();
+    return `${this._section(this._t("Humidity sensors"), [sensors],
+      this._t("Sensors come from the selected humidifiers. Choose how to combine several readings. The lowest humidity is the worst reading."))}
+    ${this._section(this._t("Mist levels"), [mistGrid,
+      `<div class="hint pad">${this._text("Choose the lowest and highest mist level for each device. The middle level is spread across that range.")}</div>`
+    ], this._t("The group has three levels. Each humidifier maps them to its own mist levels."))}
+    ${this._section(this._t("When to step in"), [
+      this._humiditySlider(settings),
+      problem ? `<div class="err-line">${esc(problem)}</div>` : "",
+    ], this._t("The thresholds decide when each mist level starts. After starting, the humidifier runs until the target is reached."))}
+    ${this._section(this._t("When the target humidity is reached"), [
+      this._setting(stop, this._t("Set 0 to turn off immediately. During a delay each device uses its stage 1 setting."),
+        `<span class="num-unit">${this._edNumber("humidity_control.stop_minutes", stop, { min: 0, max: 30 })}<span class="hint">min</span></span>`),
+      this._setting(turnOn, this._t("Leave humidifiers that are off alone if disabled."), this._edSwitch("humidity_control.turn_on", turnOn)),
+    ])}`;
+  }
+
+  _humidityMistGrid(members, settings) {
+    const predictions = this._edit.preview?.humidity || [];
+    const rows = members.map((device) => {
+      const [low, mid, high] = this._humidifierMist(device.entity_id);
+      const individual = low > high || mid !== Math.ceil((low + high) / 2);
+      const prediction = predictions.find((reading) => reading.entity_id === device.entity_id);
+      const deficit = prediction?.target - prediction?.value;
+      const active = settings.enabled && settings.mode === "auto" && (prediction?.mist > 0 || prediction?.status === "off_band")
+        ? deficit >= settings.high_below ? 3 : deficit >= settings.medium_below ? 2 : 1 : 0;
+      const step = (level) => level === 0 ? this._text("Off") : level;
+      const select = (limit, current, options, label) => `<div><select class="inp sm" data-humidifier-mist="${esc(device.entity_id)}" data-limit="${limit}"
+        aria-label="${this._text(label, { device: device.title })}">${options.map((level) =>
+          `<option value="${level}"${current === level ? " selected" : ""}>${step(level)}</option>`).join("")}</select></div>`;
+      return `<div class="gl"><span class="mem-name">${esc(device.title)}</span><span class="hint">${this._text(individual ? "Saved individual mapping" : "3 mist levels")}</span></div>
+        ${select("low", low, HUMIDITY_MIST_STEPS.filter((level) => level <= Math.max(low, high)), "Lowest mist level of {device}")}
+        ${select("high", high, HUMIDITY_MIST_STEPS.filter((level) => level >= Math.min(low, high)), "Highest mist level of {device}")}
+        ${[low, mid, high].map((level, i) => `<div${i + 1 === active ? ' class="cur"' : ""}>${step(level)}</div>`).join("")}`;
+    }).join("");
+    return `<div class="tbl-scroll"><div class="grid-tbl speeds mist-speeds" style="--cols:5">
+      <div class="gh gl">${this._text("Humidifier")}</div>
+      <div class="gh">${this._text("Lowest")}</div><div class="gh">${this._text("Highest")}</div>
+      ${HUMIDITY_BANDS.map((label, i) => `<div class="gh lvh">${this._text("Level {level}", { level: i + 1 })}<span>${this._text(label)}</span></div>`).join("")}
+      ${rows}</div></div>`;
+  }
+
+  _sensorPicker(type, label, menu) {
+    const open = this._edit.addOpen === (type || true);
+    return `<div class="add-wrap"><button class="btn" data-action="ed-add-toggle"${type ? ` data-type="${type}"` : ""}
+      aria-label="${esc(label)}" aria-haspopup="menu" aria-expanded="${open}">${icon("plus")}${this._text("Add sensor")}</button>${open ? menu : ""}</div>`;
+  }
+
+  _sensorEditorRow({ label, unit, chips, combine, picker = "", typed = false }) {
+    return `<div class="stype${typed ? " stype-with-picker" : ""}"><div class="stype-label">${esc(label)}<div class="hint">${esc(unit)}</div></div>
+      <div class="stype-chips">${chips || `<span class="hint">${this._text("None: this type is not used")}</span>`}</div>${combine}${picker}</div>`;
+  }
+
+  _groupSensorEditor(autoOnly) {
+    const { draft: d, addOpen } = this._edit;
+    const shown = this._draftSensors();
+    const sensorMenu = (type) => {
+      const shownIds = new Set(shown.map((s) => s.entity_id));
+      const removed = [];
+      const removedIds = new Set(d.removed_sensors);
+      const knownTypes = {};
+      for (const p of this._groups.purifiers) for (const s of p.sensors) knownTypes[s.entity_id] = s.type;
+      for (const m of this._draftMembers()) {
+        const p = this._purifier(m);
+        for (const s of p.sensors) if (removedIds.has(s.entity_id)) removed.push({ ...s, label: p.title });
+      }
+      const restored = type ? removed.filter((s) => s.type === type) : removed;
+      const extras = Object.values(this._hass?.states || {})
+        .filter((st) => {
+          const dc = st.attributes.device_class;
+          return (
+            st.entity_id.startsWith("sensor.") &&
+            (dc === "pm1" || dc === "pm25" || dc === "pm10" || knownTypes[st.entity_id]) &&
+            !shownIds.has(st.entity_id) &&
+            !removedIds.has(st.entity_id)
+          );
+        })
+        .map((st) => ({
+          entity_id: st.entity_id,
+          type: knownTypes[st.entity_id] || st.attributes.device_class,
+          label: st.attributes.friendly_name || st.entity_id,
+        }))
+        .filter((s) => !type || s.type === type)
+        .sort((a, b) => a.label.localeCompare(b.label))
+        .slice(0, 40);
+      return `<div class="menu" role="menu">${
+          restored.length
+            ? `<div class="mh">${this._text("From this group's purifiers")}</div>${restored
                 .map(
                   (s) =>
                     `<button role="menuitem" data-action="ed-restore-sensor" data-entity="${esc(s.entity_id)}"><span>${esc(
                       s.label,
-                    )} · ${esc(SENSOR_TYPE_INFO[s.type].label)}</span><span class="hint">${esc(
+                    )} · ${this._text(SENSOR_TYPE_INFO[s.type].label)}</span><span class="hint">${esc(
                       this._sensorValue(s.entity_id, s.type),
                     )}</span></button>`,
                 )
                 .join("")}`
             : ""
-        }<div class="mh">Other Home Assistant sensors</div>${
+        }<div class="mh">${this._text("Other Home Assistant sensors")}</div>${
           extras.length
             ? extras
                 .map(
                   (x) =>
                     `<button role="menuitem" data-action="ed-add-sensor" data-entity="${esc(x.entity_id)}" data-type="${x.type}"><span>${esc(
                       x.label,
-                    )} · ${esc(SENSOR_TYPE_INFO[x.type].label)}</span><span class="mono-id">${esc(x.entity_id)}</span></button>`,
+                    )} · ${this._text(SENSOR_TYPE_INFO[x.type].label)}</span><span class="mono-id">${esc(x.entity_id)}</span></button>`,
                 )
                 .join("")
-            : `<div class="hint menu-empty">No other PM1, PM2.5 or PM10 sensors</div>`
-        }</div>`
-      : "";
-    const sensors = `<div class="card section">
-      <div class="sec-head"><div><h2>Air quality sensors${autoOnly}</h2><div class="hint">Picked from the purifiers above. With several sensors of one type, pick how they are combined; the worst type decides the group's level.</div></div></div>
+            : `<div class="hint menu-empty">${type
+                ? this._text("No other {sensor} sensors", { sensor: this._t(SENSOR_TYPE_INFO[type].label) })
+                : this._text("No other PM1, PM2.5 or PM10 sensors")}</div>`
+        }</div>`;
+    };
+    const picker = (type) => this._sensorPicker(type, type
+      ? this._t("Add {sensor} sensor", { sensor: this._t(SENSOR_TYPE_INFO[type].label) })
+      : this._t("Add sensor"), addOpen === (type || true) ? sensorMenu(type) : "");
+    const typeRows = SENSOR_TYPES.map((t) => {
+      const matching = shown.filter((s) => s.type === t);
+      const chips = matching
+        .map(
+          (s) => `<span class="schip"><span>${esc(s.label)}</span><b>${esc(this._sensorValue(s.entity_id, t))}</b>
+            <button data-action="ed-remove-sensor" data-entity="${esc(s.entity_id)}" aria-label="${this._text("Remove {sensor} {type}", { sensor: s.label, type: SENSOR_TYPE_INFO[t].label })}">${icon("close")}</button></span>`,
+        )
+        .join("");
+      const how = d.combine?.[t] || "max";
+      const combine = matching.length > 1
+        ? `<label class="combine"><span class="hint">${this._text("Combine")}</span><select class="inp sm" data-combine="${t}" aria-label="${this._text("Combine the {sensor} sensors", { sensor: this._t(SENSOR_TYPE_INFO[t].label) })}">${COMBINE_OPTIONS.map(
+            ([value, label]) =>
+              `<option value="${value}"${value === how ? " selected" : ""}>${this._text(
+                this._automation && value === "max" ? "Worst sensor" : label,
+              )}</option>`,
+          ).join("")}</select></label>`
+        : "";
+      return this._sensorEditorRow({
+        label: this._t(SENSOR_TYPE_INFO[t].label), unit: SENSOR_TYPE_INFO[t].unit, chips, combine,
+        picker: this._automation ? picker(t) : "", typed: this._automation,
+      });
+    }).join("");
+    return `<div class="card section">
+      <div class="sec-head"><div><h2>${this._text("Air quality sensors")}${autoOnly}</h2><div class="hint">${this._text("Picked from the purifiers above. With several sensors of one type, pick how they are combined; the worst type decides the group's level.")}</div></div></div>
       ${typeRows}
-      <div class="add-wrap"><button class="btn" data-action="ed-add-toggle" aria-haspopup="menu" aria-expanded="${e.addOpen}">${icon(
-        "plus",
-      )}Add sensor</button>${menu}</div>
+      ${this._automation ? "" : picker()}
+    </div>`;
+  }
+
+  _groupEditor() {
+    if (this._groupsError)
+      return `<div class="card empty"><p class="bad">${esc(this._groupsError)}</p>
+        <button class="btn" data-action="groups-retry">${this._text("Try again")}</button></div>`;
+    if (!this._groups) return `<div class="card empty"><span class="spinner"></span> ${this._text("Loading…")}</div>`;
+    this._ensureEdit();
+    const e = this._edit;
+    if (e.missing)
+      return `<div class="card empty"><p>${this._text("This group no longer exists.")}</p>
+        <button class="btn" data-action="navigate" data-path="${esc(this._groupsPath())}">${this._text("All groups")}</button></div>`;
+    const d = e.draft;
+    const chosen = new Set(this._draftMembers());
+    const selectedHumidifiers = new Set(d.humidifiers || []);
+    const purifierControls = !this._automation || chosen.size > 0;
+    const humidityControls = this._automation && selectedHumidifiers.size > 0;
+    const mixed = purifierControls && humidityControls;
+    const manual = d.mode === "manual";
+    const autoOnly = manual ? `<span class="tag">${this._text("Used in Auto only")}</span>` : "";
+    const levels = GROUP_LEVELS;
+
+    // General
+    const areas = Object.values(this._hass?.areas || {}).sort((a, b) => a.name.localeCompare(b.name));
+    const areaOptions = `<option value="">${this._text("No room")}</option>${areas
+      .map(
+        (a) =>
+          `<option value="${esc(a.area_id)}"${a.area_id === d.area_id ? " selected" : ""}>${esc(a.name)}</option>`,
+      )
+      .join("")}`;
+    const mode = (field, settings, groupLevels, label, hint, levelLabel) => this._setting(
+      this._t(label), this._t(hint),
+      `<div class="ged-modes">${this._edSegs(`${field}mode`, [
+        ["auto", this._t("Auto")], ["manual", this._t("Manual")],
+      ], settings.mode, this._t(label === "Mode" ? "Group mode" : label))}${settings.mode === "manual"
+        ? this._edSegs(`${field}manual_level`, groupLevels.map((n) => [n, String(n)]), settings.manual_level, this._t(levelLabel))
+        : ""}</div>`,
+    );
+    const control = (field, label, hint) => this._setting(this._t(label), this._t(hint), this._edSwitch(field, this._t(label)));
+    const general = `<div class="card section">
+      <div class="sec-head"><h2>${this._text("General")}</h2></div>
+      <div class="ged-fields">
+        <label class="field">${this._text("Name")}<input class="inp" type="text" data-ed-field="name" value="${esc(d.name)}" placeholder="${this._text("Living room")}"></label>
+        <label class="field">${this._text("Room (Home Assistant area)")}<select class="inp" data-ed-field="area_id">${areaOptions}</select></label>
+      </div>
+      ${purifierControls ? mode("", d, levels, mixed ? "Purifier mode" : "Mode",
+        manual ? "You pick one speed; every purifier follows it" : "The sensors pick the speed", "Group speed") : ""}
+      ${purifierControls ? control("enabled", mixed ? "Purifier group control" : "Group control", "When off, the purifiers are left alone") : ""}
+      ${humidityControls ? mode("humidity_control.", d.humidity_control, HUMIDITY_LEVELS, mixed ? "Humidifier mode" : "Mode",
+        d.humidity_control.mode === "manual"
+          ? "You pick one mist level for all humidifiers"
+          : "The humidity readings and targets pick the mist level", "Group mist level") : ""}
+      ${humidityControls ? control("humidity_control.enabled", mixed ? "Humidifier group control" : "Group control", "When off, the humidifiers are left alone") : ""}
+    </div>`;
+
+    const knownHumidifiers = this._automation ? this._groups.humidifiers || [] : [];
+    const knownIds = new Set(knownHumidifiers.map((device) => device.entity_id));
+    const humidifiers = this._automation ? [
+      ...knownHumidifiers,
+      ...this._groupHumidifiers(d).filter((device) => !knownIds.has(device.entity_id)),
+    ] : [];
+    const rows = [
+      ...this._groupPurifiers().map((device) => ({ device, humidifier: false })),
+      ...humidifiers.map((device) => ({ device, humidifier: true })),
+    ].map(({ device, humidifier }) => {
+      const other = device.group_id && device.group_id !== d.id;
+      const tags = [];
+      if (other) {
+        const group = this._listedGroups().find((g) => g.id === device.group_id);
+        tags.push(["", group ? this._t("In {group}", { group: group.name }) : this._t("In a group")]);
+      } else if (d.area_id && device.area_id === d.area_id) tags.push(["sug", this._t("In this room")]);
+      else if (device.area_id) tags.push(["", this._areaName(device.area_id)]);
+      if (this._offline(device.entity_id)) tags.push(["err", this._t("Offline")]);
+      const selected = (humidifier ? selectedHumidifiers : chosen).has(device.entity_id);
+      const description = humidifier
+        ? `${this._t("Target humidity")} ${this._groupHumidityTarget(d)}`
+        : this._t("{model} · {count} speeds{suffix}", {
+          model: device.model || "Levoit",
+          count: device.speeds,
+          suffix: device.sensors.length ? "" : this._t(" · no air sensor"),
+        });
+      return `<label class="mem${other ? " dis" : ""}">
+        <input type="checkbox" data-member="${esc(device.entity_id)}" ${humidifier ? "data-humidifier" : ""} ${
+          selected ? "checked" : ""
+        } ${other ? "disabled" : ""} aria-label="${esc(device.title)}">
+        <span class="dev-tile">${deviceImage(device.model)}</span>
+        <span class="mem-text"><span class="mem-name">${esc(device.title)}</span><span class="hint">${esc(description)}</span></span>
+        <span class="tags">${tags
+          .filter(([, label]) => label)
+          .map(([kind, label]) => `<span class="tag ${kind}">${esc(label)}</span>`)
+          .join("")}</span>
+      </label>`;
+    }).join("");
+    const validMembers = this._validGroupMembers(chosen.size, selectedHumidifiers.size);
+    const devices = `<div class="card section">
+      <div class="sec-head"><div><h2>${this._text(this._automation ? "Devices" : "Purifiers")}</h2>${
+        this._automation ? "" : `<div class="hint">${this._text("Purifiers in {room} are suggested; you can add any purifier.", {
+          room: this._areaName(d.area_id) || this._t("the group's room"),
+        })}</div>`
+      }</div>
+        <span class="tag ${validMembers ? "sug" : "err"}">${this._text("{count} selected{hint}", {
+          count: chosen.size + selectedHumidifiers.size,
+          hint: validMembers ? "" : this._t(this._automation ? " · pick at least 1" : " · pick at least 2"),
+        })}</span></div>
+      ${rows}
+      <div class="mem dis"><input type="checkbox" disabled aria-label="${this._text("Other fans")}"><span class="dev-tile">${icon(
+        "fan",
+      )}</span><span class="mem-text"><span class="mem-name">${this._text("Other fans")}</span><span class="hint">${this._text("Any Home Assistant fan entity")}</span></span><span class="tags"><span class="tag">${this._text("Coming later")}</span></span></div>
     </div>`;
 
     // Speeds: each purifier's lowest and highest step, and its step per level
@@ -3496,34 +4003,28 @@ class LevoitEsphomePanel extends HTMLElement {
         const highs = ladder
           .filter((s, i) => typeof s === "number" && (i > li || i === hi))
           .map((s) => option(s, high));
-        return `<div class="gl"><span class="mem-name">${esc(p.title)}</span><span class="hint">${p.speeds} speeds${
-          p.sleep ? " + Sleep" : ""
-        }</span></div>
-          <div><select class="inp sm" data-member-lo="${esc(p.entity_id)}" aria-label="Lowest step of ${esc(
-            p.title,
-          )}">${lows.join("")}</select></div>
-          <div><select class="inp sm" data-member-hi="${esc(p.entity_id)}" aria-label="Highest speed of ${esc(
-            p.title,
-          )}">${highs.join("")}</select></div>
+        return `<div class="gl"><span class="mem-name">${esc(p.title)}</span><span class="hint">${this._text("{count} speeds{suffix}", { count: p.speeds, suffix: p.sleep ? this._t(" + Sleep") : "" })}</span></div>
+          <div><select class="inp sm" data-member-lo="${esc(p.entity_id)}" aria-label="${this._text("Lowest step of {device}", { device: p.title })}">${lows.join("")}</select></div>
+          <div><select class="inp sm" data-member-hi="${esc(p.entity_id)}" aria-label="${this._text("Highest speed of {device}", { device: p.title })}">${highs.join("")}</select></div>
           ${levels
             .map((l) => `<div class="${l === now ? "cur" : ""}">${esc(this._stepLabel(p, memberStep(l, p, rng)))}</div>`)
             .join("")}`;
       })
       .join("");
     const speed = `<div class="card section">
-      <div class="sec-head"><div><h2>Speeds</h2><div class="hint">The group works in 4 levels; each purifier spreads them over its own speeds</div></div>
-        ${now ? `<span class="tag sug">Now: level ${now} · ${esc(AQI_WORDS[now])}</span>` : ""}</div>
+      <div class="sec-head"><div><h2>${this._text("Speeds")}</h2><div class="hint">${this._text("The group works in 4 levels; each purifier spreads them over its own speeds")}</div></div>
+        ${now ? `<span class="tag sug">${this._text("Now: level {level} · {quality}", { level: now, quality: this._t(AQI_WORDS[now]) })}</span>` : ""}</div>
       ${
         members.length
-          ? `<div class="tbl-scroll"><div class="grid-tbl speeds" style="--cols:6"><div class="gh gl">Purifier</div><div class="gh">Lowest</div><div class="gh">Highest</div>${levels
+          ? `<div class="tbl-scroll"><div class="grid-tbl speeds" style="--cols:6"><div class="gh gl">${this._text("Purifier")}</div><div class="gh">${this._text("Lowest")}</div><div class="gh">${this._text("Highest")}</div>${levels
               .map(
                 (l) =>
-                  `<div class="gh lvh${l === now ? " cur" : ""}">Level ${l}<span>${esc(AQI_WORDS[l])}</span></div>`,
+                  `<div class="gh lvh${l === now ? " cur" : ""}">${this._text("Level {level}", { level: l })}<span>${this._text(AQI_WORDS[l])}</span></div>`,
               )
               .join("")}${mapRows}</div></div>`
           : ""
       }
-      <div class="hint pad">Pick what each purifier runs at in very good air (Off, Sleep or a speed) and its highest speed; the levels in between are spread across that range.</div>
+      <div class="hint pad">${this._text("Pick what each purifier runs at in very good air (Off, Sleep or a speed) and its highest speed; the levels in between are spread across that range.")}</div>
     </div>`;
 
     // When to step in
@@ -3542,21 +4043,19 @@ class LevoitEsphomePanel extends HTMLElement {
       const handles = th
         .map(
           (v, i) =>
-            `<span class="mv" data-th-label="${i}" style="left: ${pos(v)}">${esc(formatNumber(v))}</span>
-            <input type="range" min="0" max="1000" step="1" value="${Math.round(thFrac(v) * 1000)}" data-th="${t}.${i}" aria-label="${esc(
-              label,
-            )}: level ${i + 2} starts at" aria-valuetext="${esc(formatNumber(v))} µg/m³">`,
+            `<span class="mv" data-th-label="${i}" style="left: ${pos(v)}">${esc(this._formatNumber(v))}</span>
+            <input type="range" min="0" max="1000" step="1" value="${Math.round(thFrac(v) * 1000)}" data-th="${t}.${i}" aria-label="${this._text("{sensor}: level {level} starts at", { sensor: label, level: i + 2 })}" aria-valuetext="${esc(this._formatNumber(v))} µg/m³">`,
         )
         .join("");
       return `<div class="th-row"><div class="stype-label">${esc(label)}<div class="hint">µg/m³</div></div>
         <div class="ms"><div class="trk" style="background: ${track}"></div>${handles}${ticks}</div></div>`;
     }).join("");
     const legend = GROUP_LEVELS.map(
-      (l) => `<span class="lg"><i class="q${l}"></i>${l} · ${esc(AQI_WORDS[l])}</span>`,
+      (l) => `<span class="lg"><i class="q${l}"></i>${l} · ${this._text(AQI_WORDS[l])}</span>`,
     ).join("");
-    const aqiMap = GROUP_LEVELS.map((l) => `<span class="lmap q${l}">${l} → level ${l}</span>`).join("");
+    const aqiMap = GROUP_LEVELS.map((l) => `<span class="lmap q${l}">${this._text("{value} → level {level}", { value: l, level: l })}</span>`).join("");
     const stepIn = `<div class="card section">
-      <div class="sec-head"><div><h2>When to step in${autoOnly}</h2><div class="hint">Level 1 is the baseline (very good air). A reading at or above a value starts that level; the worst sensor type wins.</div></div></div>
+      <div class="sec-head"><div><h2>${this._text("When to step in")}${autoOnly}</h2><div class="hint">${this._text("Level 1 is the baseline (very good air). A reading at or above a value starts that level; the worst sensor type wins.")}</div></div></div>
       <div class="lgs">${legend}</div>
       ${thRows}
       <div class="th-row"><div class="stype-label">${esc(SENSOR_TYPE_INFO.aqi.label)}<div class="hint">${esc(
@@ -3564,88 +4063,90 @@ class LevoitEsphomePanel extends HTMLElement {
       )}</div></div><div class="lmaps">${aqiMap}</div></div>
       ${thError ? `<div class="err-line">${esc(thError)}</div>` : ""}
       <div class="rise">
-        ${this._edSwitch("rise.enabled", "Rising fast rule")}
-        <span>Rising fast: go straight to level 4 if PM2.5 climbs</span>
-        ${this._edNumber("rise.pm25", "PM2.5 rise in µg/m³", { min: 1, step: "any" })}
-        <span class="hint">µg/m³ within</span>
-        ${this._edNumber("rise.window_min", "Rise window in minutes", { min: 1 })}
+        ${this._edSwitch("rise.enabled", this._t("Rising fast rule"))}
+        <span>${this._text("Rising fast: go straight to level 4 if PM2.5 climbs")}</span>
+        ${this._edNumber("rise.pm25", this._t("PM2.5 rise in µg/m³"), { min: 1, step: "any" })}
+        <span class="hint">${this._text("µg/m³ within")}</span>
+        ${this._edNumber("rise.window_min", this._t("Rise window in minutes"), { min: 1 })}
         <span class="hint">min</span>
       </div>
     </div>`;
 
     // When the air is clean again
     const clean = `<div class="card section">
-      <div class="sec-head"><h2>When the air is clean again${autoOnly}</h2></div>
+      <div class="sec-head"><h2>${this._text("When the air is clean again")}${autoOnly}</h2></div>
       ${this._setting(
-        "Stay at a level for at least",
-        "Then step down one level at a time",
-        `<span class="num-unit">${this._edNumber("hold_min", "Minimum minutes per level")}<span class="hint">min</span></span>`,
+        this._t("Stay at a level for at least"),
+        this._t("Then step down one level at a time"),
+        `<span class="num-unit">${this._edNumber("hold_min", this._t("Minimum minutes per level"))}<span class="hint">min</span></span>`,
       )}
       ${this._setting(
-        "Turn purifiers on when needed",
-        "Otherwise purifiers that are off stay off",
-        this._edSwitch("turn_on", "Turn purifiers on when needed"),
+        this._t("Turn purifiers on when needed"),
+        this._t("Otherwise purifiers that are off stay off"),
+        this._edSwitch("turn_on", this._t("Turn purifiers on when needed")),
       )}
       ${this._setting(
-        "Respect manual changes",
-        "If someone changes a purifier by hand, leave it alone for",
-        `<span class="num-unit">${this._edNumber("manual_pause_min", "Pause minutes after a manual change", {
+        this._t("Respect manual changes"),
+        this._t("If someone changes a purifier by hand, leave it alone for"),
+        `<span class="num-unit">${this._edNumber("manual_pause_min", this._t("Pause minutes after a manual change"), {
           min: 1,
-        })}<span class="hint">min</span>${this._edSwitch("respect_manual", "Respect manual changes")}</span>`,
+        })}<span class="hint">min</span>${this._edSwitch("respect_manual", this._t("Respect manual changes"))}</span>`,
       )}
     </div>`;
 
     return `<div class="ged">
-      <div class="ged-main">${general}${purifiers}${sensors}${speed}${stepIn}${clean}</div>
-      <aside class="ged-aside" aria-label="Live preview">${this._rightNow()}
-        <div class="hint now-note">The preview uses the current readings and updates as you change settings. Nothing is sent to the purifiers until you save. ▶ runs the saved settings now: the sensors' level without waiting for the hold time, also for purifiers changed by hand.</div>
-      </aside>
+      <div class="ged-main">${general}${devices}${purifierControls ? this._groupSensorEditor(autoOnly) + speed + stepIn + clean : ""}${humidityControls ? this._humidityControlEditor() : ""}</div>
+      ${purifierControls || humidityControls ? `<aside class="ged-aside" aria-label="${this._text("Live preview")}">${this._rightNow(purifierControls, humidityControls)}
+        <div class="hint now-note">${this._text(humidityControls
+          ? "The preview uses live readings and updates as you change settings. ▶ applies the saved settings to devices with group control enabled."
+          : "The preview uses the current readings and updates as you change settings. Nothing is sent to the purifiers until you save. ▶ runs the saved settings now: the sensors' level without waiting for the hold time, also for purifiers changed by hand.")}</div>
+      </aside>` : ""}
     </div>`;
   }
 
   // the editor's live preview: what the group would do with these settings now
-  _rightNow() {
+  _rightNow(purifierControls, humidityControls) {
     const e = this._edit;
     const d = e.draft;
     const p = e.preview;
     const manual = d.mode === "manual";
     if (e.previewError)
-      return `<div class="card now"><div class="now-k">Right now</div><div class="now-reason bad">${esc(
+      return `<div class="card now"><div class="now-k">${this._text("Right now")}</div><div class="now-reason bad">${esc(
         e.previewError,
       )}</div></div>`;
     if (!p)
-      return `<div class="card now"><div class="now-k">Right now</div><div class="now-reason"><span class="spinner"></span> Working it out…</div></div>`;
+      return `<div class="card now"><div class="now-k">${this._text("Right now")}</div><div class="now-reason"><span class="spinner"></span> ${this._text("Working it out…")}</div></div>`;
     const level = p.level || 0;
     const usable = p.sensors.some((s) => s.value != null);
     const title = !d.enabled
-      ? "Paused"
+      ? this._t("Paused")
       : manual
-        ? `Manual · level ${level} of 4`
+        ? this._t("Manual · level {level} of 4", { level })
         : level
-          ? `Level ${level} · ${AQI_WORDS[level]}`
-          : "Not controlling";
+          ? this._t("Level {level} · {quality}", { level, quality: this._t(AQI_WORDS[level]) })
+          : this._t("Not controlling");
     const reason = !d.enabled
-      ? "Group control is off."
+      ? this._t("Group control is off.")
       : manual
-        ? "Every purifier runs at the group speed, whatever the sensors say."
+        ? this._t("Every purifier runs at the group speed, whatever the sensors say.")
         : level
           ? p.reason || ""
           : !p.sensors.length
-            ? "No air sensors: the group never steps in."
+            ? this._t("No air sensors: the group never steps in.")
             : usable
               ? ""
-              : "No sensor has a value right now: the purifiers run on their own.";
+              : this._t("No sensor has a value right now: the purifiers run on their own.");
     const members = p.members
       .map((m) => {
         const pur = this._purifier(m.entity_id);
         const target = this._offline(m.entity_id)
-          ? "Offline · skipped"
+          ? this._t("Offline · skipped")
           : !d.enabled
             ? "Off"
             : level === 0 || m.speed == null
-              ? "Left as it is"
+              ? this._t("Left as it is")
               : typeof m.speed === "number"
-                ? `Manual · ${this._speedLabel(pur, m.speed)}`
+                ? this._t("Manual · {speed}", { speed: this._speedLabel(pur, m.speed) })
                 : this._stepLabel(pur, m.speed);
         return `<div class="now-row"><span>${esc(pur?.title || m.entity_id)}</span><b>${esc(target)}</b></div>`;
       })
@@ -3655,7 +4156,7 @@ class LevoitEsphomePanel extends HTMLElement {
         const owner = (this._groups.purifiers || []).find((x) => x.sensors.some((y) => y.entity_id === s.entity_id));
         const name = owner ? owner.title : this._hass?.states?.[s.entity_id]?.attributes?.friendly_name || s.entity_id;
         const lvl = s.value == null ? "skipped" : `level ${s.level}`;
-        return `<div class="now-row"><span>${esc(name)} ${esc(SENSOR_TYPE_INFO[s.type].label)}</span><span><b>${esc(
+        return `<div class="now-row"><span>${esc(name)} ${this._text(SENSOR_TYPE_INFO[s.type].label)}</span><span><b>${esc(
           s.value == null ? "—" : this._sensorValue(s.entity_id, s.type),
         )}</b> <span class="hint">→ ${esc(lvl)}</span></span></div>`;
       })
@@ -3664,26 +4165,63 @@ class LevoitEsphomePanel extends HTMLElement {
     const combined = (p.types || [])
       .filter((t) => t.sensors.length > 1)
       .map((t) => {
-        const how = COMBINE_WORDS[d.combine?.[t.type] || "max"];
+        const how = this._t(COMBINE_WORDS[d.combine?.[t.type] || "max"]);
         const value =
-          t.type === "aqi" ? AQI_WORDS[Math.round(t.value)] || formatNumber(t.value) : `${formatNumber(Math.round(t.value))} µg/m³`;
-        return `<div class="now-row"><span>${esc(SENSOR_TYPE_INFO[t.type].label)} · ${esc(how)} of ${
-          t.sensors.length
-        }</span><span><b>${esc(value)}</b> <span class="hint">→ level ${t.level}</span></span></div>`;
+          t.type === "aqi" ? this._t(AQI_WORDS[Math.round(t.value)]) || this._formatNumber(t.value) : `${this._formatNumber(Math.round(t.value))} µg/m³`;
+        return `<div class="now-row"><span>${esc(SENSOR_TYPE_INFO[t.type].label)} · ${this._text("{method} of {count}", { method: how, count: t.sensors.length })}</span><span><b>${esc(value)}</b> <span class="hint">${this._text("→ level {level}", { level: t.level })}</span></span></div>`;
       })
       .join("");
-    const saved = (this._groups?.groups || []).find((g) => g.id === d.id);
-    const canApply = Boolean(saved?.enabled);
+    const saved = this._listedGroups().find((g) => g.id === d.id);
+    const canApply = Boolean(saved?.enabled || saved?.humidity_control?.enabled);
+    const applyLabel = this._t(this._automation ? "Apply the saved settings now" : "Apply the saved settings to the purifiers now");
     return `<div class="card now">
-      <div class="now-head"><div class="now-k">Right now</div>
-        <button class="play" data-action="ed-apply" ${canApply ? "" : "disabled"} aria-label="Apply the saved settings to the purifiers now" title="${
-          saved ? (canApply ? "Apply the saved settings to the purifiers now" : "Group control is off") : "Save the group first"
-        }">${icon("play")}</button></div>
-      <div class="now-title"><span>${esc(title)}</span>${this._levelBars(d.enabled ? level : 0, 4)}</div>
+      <div class="now-head"><div class="now-k">${this._text("Right now")}</div>
+        <button class="play" data-action="ed-apply" ${canApply ? "" : "disabled"} aria-label="${esc(applyLabel)}" title="${esc(
+          saved ? (canApply ? applyLabel : this._t("Group control is off")) : this._t("Save the group first"),
+        )}">${icon("play")}</button></div>
+      ${purifierControls ? `<div class="now-title"><span>${esc(title)}</span>${this._levelBars(d.enabled ? level : 0, 4)}</div>
       <div class="now-reason">${esc(reason)}</div>
-      ${members ? `<div class="now-h">Purifiers</div>${members}` : ""}
-      ${sensors ? `<div class="now-h">Sensors</div>${sensors}${combined}` : ""}
+      ${members ? `<div class="now-h">${this._text("Purifiers")}</div>${members}` : ""}
+      ${sensors ? `<div class="now-h">${this._text("Sensors")}</div>${sensors}${combined}` : ""}` : ""}
+      ${humidityControls ? this._humidityNow(p.humidity || [], purifierControls) : ""}
     </div>`;
+  }
+
+  _humidityNow(readings, mixed) {
+    const draft = this._edit.draft;
+    const settings = draft.humidity_control;
+    const manual = settings.mode === "manual";
+    const title = !settings.enabled ? this._t("Paused") : manual
+      ? this._t("Manual · Level {level}", { level: settings.manual_level }) : this._t("Auto");
+    const reason = !settings.enabled ? "Group control is off." : manual
+      ? "You pick one mist level for all humidifiers" : "The humidity readings and targets pick the mist level";
+    const statusLabels = {
+      offline: "Offline · skipped", manual_pause: "Paused after a manual change",
+      paused: "Left alone", no_sensors: "Humidity reading unavailable", watching: "Waiting for the start threshold",
+      leave_off: "Left off", off_band: "Off in this humidity range", blocked: "Start blocked by the device", at_target: "Target reached", holding: "Waiting to stop",
+    };
+    const percent = (value) => Number.isFinite(value) ? `${this._formatNumber(value)} %` : "—";
+    const shared = settings.sensors.length > 1 ? readings[0]?.sensors || [] : [];
+    const sharedReadings = shared.map(({ entity_id, value }) =>
+      `<div class="now-row"><span>${esc(this._hass?.states?.[entity_id]?.attributes?.friendly_name || entity_id)}</span><b>${esc(percent(value))}</b></div>`).join("");
+    const rows = this._groupHumidifiers(draft).map((device) => {
+      const reading = readings.find(({ entity_id }) => entity_id === device.entity_id);
+      const sensor = reading?.sensor;
+      const name = sensor ? this._hass?.states?.[sensor]?.attributes?.friendly_name || sensor
+        : shared.length ? this._t("{method} of {count}", { method: this._t(COMBINE_WORDS[settings.combine]), count: shared.filter((source) => source.value != null).length }) : "";
+      const values = this._t("Current {value} · Target {target}", { value: percent(reading?.value), target: percent(reading?.target) });
+      const result = reading?.mist === 0 ? this._t("Off") : reading?.mist > 0
+        ? this._t("Mist level {level}", { level: reading.mist }) : "";
+      const status = statusLabels[reading?.status] || (reading ? "" : "Offline · skipped");
+      return `<div class="now-row now-humidity"><span><span>${esc(device.title)}</span>
+        ${name ? `<span class="hint" title="${esc(name)}">${esc(name)}</span>` : ""}<span class="hint">${esc(values)}</span></span>
+        <span>${result ? `<b>${esc(result)}</b>` : ""}${status ? `<span class="hint">${this._text(status)}</span>` : ""}</span></div>`;
+    }).join("");
+    return `<div class="${mixed ? "now-humidity-block" : ""}">
+      ${mixed ? `<div class="now-h">${this._text("Humidifiers")}</div>` : ""}
+      <div class="now-title"><span>${esc(title)}</span>${manual ? this._levelBars(settings.enabled ? settings.manual_level : 0, 3) : ""}</div>
+      <div class="now-reason">${this._text(reason)}</div>
+      ${rows}${sharedReadings ? `<div class="now-h">${this._text("Humidity sensors")}</div>${sharedReadings}` : ""}</div>`;
   }
 
   // --- device page: control helpers -------------------------------------------
@@ -3733,7 +4271,7 @@ class LevoitEsphomePanel extends HTMLElement {
     const st = this._state(key);
     if (!st) return "";
     const on = st.state === "on";
-    const off = !this._usable(st) || dim;
+    const off = !this._usable(st) || dim || Boolean(this._mcuIssue(this._page));
     return this._setting(
       label,
       hint,
@@ -3747,7 +4285,7 @@ class LevoitEsphomePanel extends HTMLElement {
   _choices(key, label, hint, { dim = false, labels = {} } = {}) {
     const st = this._state(key);
     if (!st) return "";
-    const off = !this._usable(st) || dim;
+    const off = !this._usable(st) || dim || Boolean(this._mcuIssue(this._page));
     const buttons = (st.attributes.options || [])
       .map(
         (option) =>
@@ -3756,7 +4294,7 @@ class LevoitEsphomePanel extends HTMLElement {
             "select_option",
             st.entity_id,
             { option },
-          )}>${esc(labels[option] || option)}</button>`,
+          )}>${this._text(labels[option] || option)}</button>`,
       )
       .join("");
     return this._setting(label, hint, `<div class="segs">${buttons}</div>`, dim);
@@ -3771,8 +4309,8 @@ class LevoitEsphomePanel extends HTMLElement {
     const a = st.attributes;
     const value = parseFloat(st.state);
     const known = !Number.isNaN(value);
-    const off = !this._usable(st) || dim;
-    const shown = known ? `${formatNumber(value)}${(unit ?? a.unit_of_measurement) ? ` ${unit ?? a.unit_of_measurement}` : ""}` : "—";
+    const off = !this._usable(st) || dim || Boolean(this._mcuIssue(this._page));
+    const shown = known ? `${this._formatNumber(value)}${(unit ?? a.unit_of_measurement) ? ` ${unit ?? a.unit_of_measurement}` : ""}` : "—";
     return this._setting(
       label,
       hint,
@@ -3793,12 +4331,12 @@ class LevoitEsphomePanel extends HTMLElement {
     const a = st.attributes;
     const value = parseFloat(st.state);
     const known = !Number.isNaN(value);
-    const off = !this._usable(st) || dim || !known;
+    const off = !this._usable(st) || dim || Boolean(this._mcuIssue(this._page)) || !known;
     const step = Number(a.step) || 1;
-    const show = format || ((v) => `${formatNumber(v)}${a.unit_of_measurement ? ` ${a.unit_of_measurement}` : ""}`);
+    const show = format || ((v) => `${this._formatNumber(v)}${a.unit_of_measurement ? ` ${a.unit_of_measurement}` : ""}`);
     const button = (delta, text) => {
       const next = Math.min(Number(a.max), Math.max(Number(a.min), value + delta));
-      return `<button class="step" aria-label="${delta < 0 ? "Less" : "More"}" ${
+      return `<button class="step" aria-label="${delta < 0 ? this._t("Less") : this._t("More")}" ${
         off || next === value ? "disabled" : ""
       } ${this._svc("number", "set_value", st.entity_id, { value: next })}>${text}</button>`;
     };
@@ -3818,7 +4356,7 @@ class LevoitEsphomePanel extends HTMLElement {
     const value = this._usable(st)
       ? format
         ? format(st.state)
-        : `${st.state}${(unit ?? st.attributes.unit_of_measurement) ? ` ${unit ?? st.attributes.unit_of_measurement}` : ""}`
+        : `${this._t(st.state)}${(unit ?? st.attributes.unit_of_measurement) ? ` ${unit ?? st.attributes.unit_of_measurement}` : ""}`
       : "—";
     return this._setting(label, "", `<span class="readout">${esc(value)}</span>`);
   }
@@ -3830,9 +4368,9 @@ class LevoitEsphomePanel extends HTMLElement {
     if (!st) return "";
     const ok = this._usable(st);
     const number = parseFloat(st.state);
-    const value = !ok ? "—" : Number.isFinite(number) ? formatNumber(Math.round(number)) : st.state;
+    const value = !ok ? "—" : Number.isFinite(number) ? this._formatNumber(Math.round(number)) : st.state;
     const unit = ok ? st.attributes.unit_of_measurement || "" : "";
-    const badge = ok && level ? `<span class="aqi-badge q${level}">${esc(AQI_WORDS[level])}</span>` : "";
+    const badge = ok && level ? `<span class="aqi-badge q${level}">${this._text(AQI_WORDS[level])}</span>` : "";
     return `<div class="tile"><div class="t-label">${esc(label)}</div><div class="t-val">${esc(value)}${
       unit ? `<span class="unit">${esc(unit)}</span>` : ""
     }${badge}</div></div>`;
@@ -3908,6 +4446,8 @@ class LevoitEsphomePanel extends HTMLElement {
 
   _alerts() {
     const alerts = [];
+    const issue = this._mcuIssue(this._page);
+    if (issue) alerts.push(issue);
     const noun = this._humidifier() ? "humidifier" : "purifier";
     if (this._state("binary_sensor.cover_open")?.state === "on")
       alerts.push(`The cover is open: the ${noun} stays off until it is closed.`);
@@ -3947,7 +4487,8 @@ class LevoitEsphomePanel extends HTMLElement {
     ].join("");
     let controls = "";
     if (fan) {
-      const usable = this._usable(fan);
+      const issue = this._mcuIssue(this._page);
+      const usable = this._usable(fan) && !issue;
       const on = fan.state === "on";
       const a = fan.attributes;
       const step = Number(a.percentage_step) || 25;
@@ -3956,7 +4497,7 @@ class LevoitEsphomePanel extends HTMLElement {
       const turbo = this._page.model === "ELEVA300X";
       const speedName = (n) => (turbo && n === count ? "Turbo" : humid ? `Mist ${n}` : `Speed ${n}`);
       // what it is doing, in words: "Running · Auto · Room Size · off in 1 h"
-      const offline = !usable && fan.state !== "off";
+      const offline = !this._usable(fan) && fan.state !== "off";
       const autoMode = this._state("select.auto_mode");
       const timerLeft = timerLeftMinutes(this._state("text_sensor.timer_duration_remaining"));
       const doing = [];
@@ -3967,7 +4508,7 @@ class LevoitEsphomePanel extends HTMLElement {
         // a humidifier's target mode: the humidity it runs to
         const target = this._number("number.humidity_target");
         if (humid && (a.preset_mode === "Auto" || a.preset_mode === "Humidity") && target !== null)
-          doing.push(`to ${formatNumber(target)} %`);
+          doing.push(`to ${this._formatNumber(target)} %`);
         if (this._state("binary_sensor.target_reached")?.state === "on") doing.push("target reached");
         if (timerLeft > 0) doing.push(`off in ${formatMinutes(timerLeft)}`);
       }
@@ -3994,7 +4535,7 @@ class LevoitEsphomePanel extends HTMLElement {
               "set_preset_mode",
               fan.entity_id,
               { preset_mode: mode },
-            )}>${esc(mode)}</button>`,
+            )}>${this._text(mode)}</button>`,
         )
         .join("");
       // the speed buttons look pressed in Manual only; in Auto or Sleep they show
@@ -4002,15 +4543,15 @@ class LevoitEsphomePanel extends HTMLElement {
       const manual = on && (!a.preset_mode || a.preset_mode === "Manual");
       const photo = this._device(this._pageName)?.photo_url;
       controls = `<div class="hero-controls">${photo ? deviceTile(this._page.model, photo, "hero-photo") : ""}
-        <button class="power${on ? " on" : ""}" aria-label="${on ? "Turn off" : "Turn on"}" title="${
-          on ? "Turn off" : "Turn on"
-        }" ${usable || fan.state === "off" ? "" : "disabled"} ${this._svc(
+        <button class="power${on ? " on" : ""}" aria-label="${this._text(on ? "Turn off" : "Turn on")}" title="${
+          this._text(on ? "Turn off" : "Turn on")
+        }" ${!issue && (usable || fan.state === "off") ? "" : "disabled"} ${this._svc(
           "fan",
           on ? "turn_off" : "turn_on",
           fan.entity_id,
         )}>${icon("power")}</button>
         <div class="hero-rows">
-          <div class="hero-status"><span class="hs-title">${esc(status)}</span>${
+          <div class="hero-status"><span class="hs-title">${this._text(status)}</span>${
             water ? `<span class="chip warning">${water}</span>` : ""
           }${
             statusSub ? `<span class="hs-sub">${esc(statusSub)}</span>` : ""
@@ -4032,28 +4573,29 @@ class LevoitEsphomePanel extends HTMLElement {
     </div>`;
   }
 
+
   _autoSection() {
     const mode = this._state("select.auto_mode");
     const roomSize = mode && /room|effic/i.test(mode.state);
     const highFan = this._state("text_sensor.auto_mode_room_size_high_fan");
     const highFanLeft = this._usable(highFan) && parseDuration(highFan.state) > 0;
     return this._section(
-      "Automatic",
+      this._t("Automatic"),
       [
-        this._choices("select.auto_mode", "Auto mode", "How Auto picks the speed. Choosing one switches the fan to Auto"),
+        this._choices("select.auto_mode", this._t("Auto mode"), this._t("How Auto picks the speed. Choosing one switches the fan to Auto")),
         // The preset number is only remembered on the ESP (sent when Room
         // Size is picked); the room size number sends it to the purifier now.
         // Set both, so a change applies at once and survives a mode change.
         roomSize
           ? this._state("number.auto_profile_room_size_input")
-            ? this._slider("number.auto_profile_room_size_input", "Room size", "Auto runs for a room this size", {
+            ? this._slider("number.auto_profile_room_size_input", this._t("Room size"), this._t("Auto runs for a room this size"), {
                 also: "number.efficiency_room_size",
               })
-            : this._slider("number.efficiency_room_size", "Room size", "Auto runs for a room this size")
+            : this._slider("number.efficiency_room_size", this._t("Room size"), this._t("Auto runs for a room this size"))
           : "",
-        highFanLeft ? this._readout("text_sensor.auto_mode_room_size_high_fan", "High speed for another") : "",
-        this._toggle("switch.dynamic_manual", "Dynamic manual", "In Manual, the speed goes up when the air gets bad"),
-        this._toggle("switch.adaptive_start", "Adaptive start", "Stored on the purifier; VeSync runs it in its cloud"),
+        highFanLeft ? this._readout("text_sensor.auto_mode_room_size_high_fan", this._t("High speed for another")) : "",
+        this._toggle("switch.dynamic_manual", this._t("Dynamic manual"), this._t("In Manual, the speed goes up when the air gets bad")),
+        this._toggle("switch.adaptive_start", this._t("Adaptive start"), this._t("Stored on the purifier; VeSync runs it in its cloud")),
       ],
     );
   }
@@ -4064,23 +4606,23 @@ class LevoitEsphomePanel extends HTMLElement {
     const profile = this._state("select.sleep_preference");
     if (!profile) return "";
     const dim = profile.state === "Default";
-    const sleepLevel = (v) => (v >= 5 ? "Auto" : `Level ${formatNumber(v)}`);
+    const sleepLevel = (v) => (v >= 5 ? this._t("Auto") : this._t("Level {level}", { level: this._formatNumber(v) }));
     return this._section(
-      "Sleep",
+      this._t("Sleep"),
       [
-        this._choices("select.sleep_preference", "Sleep profile", "Custom1 / Custom2 use the steps below; Default uses the purifier's own"),
-        dim ? `<div class="hint pad">Pick Custom1 or Custom2 to change the steps below.</div>` : "",
-        this._subhead("1 · Quick clean first"),
-        this._toggle("switch.quick_clean", "Quick clean", "Run fast for a while before sleep", { dim }),
-        this._stepper("number.quick_clean_minutes", "For", "", { dim, format: (v) => formatMinutes(v) }),
-        this._stepper("number.quick_clean_fan_level", "At level", "", { dim, format: (v) => `Level ${formatNumber(v)}` }),
-        this._subhead("2 · Sleep"),
-        this._stepper("number.sleep_minutes", "Sleep for", "", { dim, format: (v) => formatMinutes(v) }),
-        this._stepper("number.sleep_fan_level", "At level", "", { dim, format: sleepLevel }),
-        this._subhead("3 · Then"),
-        this._toggle("switch.daytime_enabled", "Daytime mode", "Switch to a daytime mode when sleep ends", { dim }),
-        this._choices("select.daytime_fan_mode", "Mode", "", { dim }),
-        this._stepper("number.daytime_fan_level", "Level", "", { dim, format: (v) => `Level ${formatNumber(v)}` }),
+        this._choices("select.sleep_preference", this._t("Sleep profile"), this._t("Custom1 / Custom2 use the steps below; Default uses the purifier's own")),
+        dim ? `<div class="hint pad">${this._text("Pick Custom1 or Custom2 to change the steps below.")}</div>` : "",
+        this._subhead(this._t("1 · Quick clean first")),
+        this._toggle("switch.quick_clean", this._t("Quick clean"), this._t("Run fast for a while before sleep"), { dim }),
+        this._stepper("number.quick_clean_minutes", this._t("For"), "", { dim, format: (v) => formatMinutes(v) }),
+        this._stepper("number.quick_clean_fan_level", this._t("At level"), "", { dim, format: (v) => this._t("Level {level}", { level: this._formatNumber(v) }) }),
+        this._subhead(this._t("2 · Sleep")),
+        this._stepper("number.sleep_minutes", this._t("Sleep for"), "", { dim, format: (v) => formatMinutes(v) }),
+        this._stepper("number.sleep_fan_level", this._t("At level"), "", { dim, format: sleepLevel }),
+        this._subhead(this._t("3 · Then")),
+        this._toggle("switch.daytime_enabled", this._t("Daytime mode"), this._t("Switch to a daytime mode when sleep ends"), { dim }),
+        this._choices("select.daytime_fan_mode", this._t("Mode"), "", { dim }),
+        this._stepper("number.daytime_fan_level", this._t("Level"), "", { dim, format: (v) => this._t("Level {level}", { level: this._formatNumber(v) }) }),
       ],
     );
   }
@@ -4100,18 +4642,18 @@ class LevoitEsphomePanel extends HTMLElement {
           )}" data-number="${esc(st.entity_id)}" ${this._usable(st) ? "" : "disabled"}>`
         : "";
     return this._section(
-      "Quiet period",
+      this._t("Quiet period"),
       [
         this._toggle(
           "switch.quiet_period",
-          "Quiet period",
-          active ? "Active now: the fan runs one level lower" : "Runs the fan one level lower",
+          this._t("Quiet period"),
+          active ? this._t("Active now: the fan runs one level lower") : this._t("Runs the fan one level lower"),
         ),
-        this._choices("select.quiet_trigger", "Starts", "", { labels: { Light: "When dark", Timer: "At set times" } }),
+        this._choices("select.quiet_trigger", this._t("Starts"), "", { labels: { Light: this._t("When dark"), Timer: this._t("At set times") } }),
         byTime && (start || end)
-          ? this._setting("From – to", "", `<div class="times">${time(start)}<span>–</span>${time(end)}</div>`)
+          ? this._setting(this._t("From – to"), "", `<div class="times">${time(start)}<span>–</span>${time(end)}</div>`)
           : "",
-        this._toggle("switch.dynamic_sleep", "Dynamic sleep", "In Sleep, the speed goes up when the air gets bad"),
+        this._toggle("switch.dynamic_sleep", this._t("Dynamic sleep"), this._t("In Sleep, the speed goes up when the air gets bad")),
       ],
     );
   }
@@ -4121,19 +4663,23 @@ class LevoitEsphomePanel extends HTMLElement {
     if (!timer) return "";
     const left = timerLeftMinutes(this._state("text_sensor.timer_duration_remaining"));
     const total = parseDuration(this._state("text_sensor.timer_duration_initial")?.state) / 60;
-    const running = left > 0;
+
     // the timer number counts minutes, or hours on the Superior 6000S
     const hours = timer.attributes.unit_of_measurement === "h";
     const max = (Number(timer.attributes.max) || (hours ? 12 : 1440)) * (hours ? 60 : 1);
     // "unknown" is a timer never set since the ESP started: the OasisMist 450S
     // and Classic 300S report it only then
     const fan = this._pageFan();
+    const lv600s = this._page.model === "LV600S";
+    const pending = lv600s && fan?.state === "off" && this._usable(timer) ? Number(timer.state) : 0;
+    const queued = Number.isFinite(pending) && pending > 0;
+    const running = left > 0 && !queued;
     const ready = this._usable(timer) || (timer.state === "unknown" && this._usable(fan));
     // these two count down on the ESP, which clears a timer while the unit is off
     const needsOn = ["OASISMIST450S", "CLASSIC300S"].includes(this._page.model) && fan?.state === "off";
-    const usable = ready && !needsOn;
+    const usable = ready && !needsOn && !this._mcuIssue(this._page);
     // whole minutes (hours) the timer number takes, up to its max
-    const presets = (hours ? [60, 120, 240, 480, 720] : [30, 60, 120, 240, 480, 720]).filter((m) => m <= max);
+    const presets = (hours ? [60, 120, 240, 480, 720] : [...(lv600s ? [1] : []), 30, 60, 120, 240, 480, 720]).filter((m) => m <= max);
     const set = (minutes, text, cls) =>
       `<button class="${cls}" ${usable ? "" : "disabled"} ${this._svc("number", "set_value", timer.entity_id, {
         value: hours ? minutes / 60 : minutes,
@@ -4145,36 +4691,37 @@ class LevoitEsphomePanel extends HTMLElement {
           }</span></div>
           ${total ? `<div class="bar"><span style="width:${Math.min(100, Math.round((left / total) * 100))}%"></span></div>` : ""}
         </div>`
-      : `<div class="muted pad">No timer running. ${
-          needsOn
-            ? "Turn the humidifier on to set one."
-            : `Pick a time to turn the ${this._humidifier() ? "humidifier" : "purifier"} off.`
-        }</div>`;
+      : queued ? `<div class="muted pad">${this._text("{time} starts when switched on", { time: formatMinutes(pending) })}</div>`
+      : `<div class="muted pad">${this._text(needsOn
+          ? "No timer running. Turn the humidifier on to set one."
+          : this._humidifier()
+            ? "No timer running. Pick a time to turn the humidifier off."
+            : "No timer running. Pick a time to turn the purifier off.")}</div>`;
     return this._section(
-      "Timer",
+      this._t("Timer"),
       [
         status,
-        `<div class="opts" role="group" aria-label="${running ? "New timer" : "Turn off in"}">${presets
+        `<div class="opts" role="group" aria-label="${running || queued ? "New timer" : "Turn off in"}">${presets
           .map((m) => set(m, formatMinutes(m), "opt"))
           .join("")}</div>`,
       ],
       "",
-      running ? set(0, "Cancel", "btn text") : "",
+      running || queued ? set(0, this._t("Cancel"), "btn text") : "",
     );
   }
 
   _displaySection() {
     const dark = this._state("binary_sensor.dark_detected");
-    const lightHint = `Dims the display in the dark${
-      dark && this._usable(dark) ? ` (now: ${dark.state === "on" ? "dark" : "light"})` : ""
-    }`;
-    return this._section("Display & panel", [
-      this._toggle("switch.display", "Display", "The panel's lights"),
-      this._toggle("switch.light_detect", "Light detect", lightHint),
-      this._choices("select.nightlight", "Night light", ""),
-      this._toggle("switch.aqi_ring_dim", "Dim the AQI ring", ""),
-      this._toggle("switch.mute", "Mute", "No beeps from the panel"),
-      this._toggle("switch.child_lock", "Child lock", "The buttons on the purifier do nothing"),
+    const lightHint = dark && this._usable(dark)
+      ? this._t("Dims the display in the dark (now: {light})", { light: this._t(dark.state === "on" ? "dark" : "light") })
+      : this._t("Dims the display in the dark");
+    return this._section(this._t("Display & panel"), [
+      this._toggle("switch.display", this._t("Display"), this._t("The panel's lights")),
+      this._toggle("switch.light_detect", this._t("Light detect"), lightHint),
+      this._choices("select.nightlight", this._t("Night light"), ""),
+      this._toggle("switch.aqi_ring_dim", this._t("Dim the AQI ring"), ""),
+      this._toggle("switch.mute", this._t("Mute"), this._t("No beeps from the panel")),
+      this._toggle("switch.child_lock", this._t("Child lock"), this._t("The buttons on the purifier do nothing")),
     ]);
   }
 
@@ -4215,7 +4762,7 @@ class LevoitEsphomePanel extends HTMLElement {
   _mistSection() {
     return this._section("Mist", [
       this._stepper("number.warm_level", "Warm mist", "Heats the water for a warm mist", {
-        format: (v) => (v ? `Level ${formatNumber(v)}` : "Off"),
+        format: (v) => (v ? `Level ${this._formatNumber(v)}` : "Off"),
       }),
     ]);
   }
@@ -4299,6 +4846,8 @@ class LevoitEsphomePanel extends HTMLElement {
     const reminder = this._state("switch.cleaning_reminder");
     const off = Boolean(reminder) && reminder.state !== "on";
     return this._section("Water & cleaning", [
+      this._readout("binary_sensor.mcu_connection", this._t("MCU connection"), { format: word(this._t("Connected"), this._t("Disconnected")) }),
+      this._readout("binary_sensor.mcu_fault", this._t("MCU fault"), { format: word(this._t("Fault"), "OK") }),
       this._readout("binary_sensor.tank_removed", "Tank", { format: word("Removed", "In place") }),
       this._readout("binary_sensor.water_tank_empty", "Water", {
         // out of water stays until the refill, see _water
@@ -4311,7 +4860,7 @@ class LevoitEsphomePanel extends HTMLElement {
       ),
       this._stepper("number.cleaning_interval", "Every", "", {
         dim: off,
-        format: (v) => `${formatNumber(v)} day${v === 1 ? "" : "s"}`,
+        format: (v) => `${this._formatNumber(v)} day${v === 1 ? "" : "s"}`,
       }),
       this._readout("binary_sensor.cleaning_due", "Cleaning", { format: word("Due", "Not due") }),
       done
@@ -4336,31 +4885,31 @@ class LevoitEsphomePanel extends HTMLElement {
       life === null
         ? ""
         : `<div class="filter-big${life < 5 ? " bad" : life < 20 ? " low" : ""}">
-            <div class="big">${esc(formatNumber(Math.round(life)))}<span class="muted"> % left</span></div>
+            <div class="big">${esc(this._formatNumber(Math.round(life)))}<span class="muted"> ${this._text("% left")}</span></div>
             <div class="bar"><span style="width:${Math.max(0, Math.min(100, life))}%"></span></div>
           </div>`;
     return this._section(
-      "Filter",
+      this._t("Filter"),
       [
         bar,
-        this._stepper("number.filter_lifetime_months", "Filter lasts", "Used to work out the %", {
-          format: (v) => `${formatNumber(v)} month${v === 1 ? "" : "s"}`,
+        this._stepper("number.filter_lifetime_months", this._t("Filter lasts"), this._t("Used to work out the %"), {
+          format: (v) => this._t(v === 1 ? "{count} month" : "{count} months", { count: this._formatNumber(v) }),
         }),
         reset
           ? this._setting(
-              "New filter fitted?",
-              "Starts the filter life at 100 % again",
+              this._t("New filter fitted?"),
+              this._t("Starts the filter life at 100 % again"),
               `<button class="btn" ${this._usable(reset) || reset.state === "unknown" ? "" : "disabled"} ${this._svc(
                 "button",
                 "press",
                 reset.entity_id,
                 {},
-                "Reset the filter life to 100 %? Do this after fitting a new filter.",
-              )}>Reset</button>`,
+                this._t("Reset the filter life to 100 %? Do this after fitting a new filter."),
+              )}>${this._text("Reset")}</button>`,
             )
           : "",
       ],
-      "Worked out on the ESP from the air moved, not measured",
+      this._t("Worked out on the ESP from the air moved, not measured"),
     );
   }
 
@@ -4372,10 +4921,12 @@ class LevoitEsphomePanel extends HTMLElement {
     return this._pageName ? `device:${this._pageName}` : null;
   }
 
-  // the air quality sensors this device has, one chart each (and the level band)
+  // The recorder can supply either purifier statistics or recorded humidifier states.
   _historySeries() {
     if (this._view === "groupdetail") {
-      const entities = this._detailGroup()?.entities || {};
+      const group = this._detailGroup();
+      if (this._automation && !group?.members.length) return [];
+      const entities = group?.entities || {};
       const series = GROUP_HISTORY_SERIES.filter((s) => entities[s.key]).map((s) => ({
         ...s,
         entity: entities[s.key],
@@ -4384,6 +4935,8 @@ class LevoitEsphomePanel extends HTMLElement {
       return series;
     }
     const controls = this._page?.controls || {};
+    if (this._humidifier())
+      return HUMIDIFIER_HISTORY_SERIES.filter((s) => controls[s.key]).map((s) => ({ ...s, title: this._t(s.title), entity: controls[s.key] }));
     const series = HISTORY_SERIES.filter((s) => controls[s.key]).map((s) => ({ ...s, entity: controls[s.key] }));
     const level = controls["sensor.aqi"];
     const index = controls["sensor.aqi_index"];
@@ -4409,11 +4962,12 @@ class LevoitEsphomePanel extends HTMLElement {
     let now = "—";
     if (ok && s.band) {
       // the level and its word, "4 Poor" (the index without a level sensor: "232 Poor")
-      const shownValue = formatNumber(Math.round(parseFloat(st.state)));
+      const shownValue = this._formatNumber(Math.round(parseFloat(st.state)));
       now = `${shownValue} ${AQI_WORDS[this._bandLevel(s, st.state)] || ""}`.trim();
     } else if (ok) {
       const unit = st.attributes.unit_of_measurement || "";
-      now = `${formatNumber(Math.round(parseFloat(st.state)))}${unit ? ` ${unit}` : ""}`;
+      const scale = 10 ** (s.decimals ?? 0);
+      now = `${this._formatNumber(Math.round(parseFloat(st.state) * scale) / scale)}${unit ? ` ${unit}` : ""}`;
     }
     const shown = !this._histHidden.has(s.key);
     const swatch = s.band
@@ -4434,20 +4988,44 @@ class LevoitEsphomePanel extends HTMLElement {
     const start = end - range.ms;
     this._historyLoading = true;
     try {
+      const raw = this._view === "device" && this._humidifier();
+      const ids = [...new Set(series.flatMap((s) => [s.entity, s.index].filter(Boolean)))];
       const result = await this._hass.callWS({
-        type: "recorder/statistics_during_period",
         start_time: new Date(start).toISOString(),
         end_time: new Date(end).toISOString(),
-        statistic_ids: [...new Set(series.flatMap((s) => [s.entity, s.index].filter(Boolean)))],
-        period: range.period,
-        types: ["mean"],
+        ...(raw ? {
+          type: "history/history_during_period", entity_ids: ids,
+          include_start_time_state: true, no_attributes: true, minimal_response: true,
+        } : {
+          type: "recorder/statistics_during_period", statistic_ids: ids,
+          period: range.period, types: ["mean"],
+        }),
       });
       if (name !== this._historyKey() || rangeKey !== this._historyRange) return;
       const data = {};
-      for (const id of new Set(series.flatMap((s) => [s.entity, s.index].filter(Boolean))))
-        data[id] = (result?.[id] || [])
-          .map((p) => [typeof p.start === "number" ? p.start : Date.parse(p.start), p.mean])
-          .filter(([t, v]) => Number.isFinite(t) && v !== null && v !== undefined);
+      for (const id of ids) {
+        const points = result?.[id] || [];
+        if (raw) {
+          const samples = points.map((point) => [
+            typeof point.lu === "number" ? point.lu * 1000 : Date.parse(point.last_updated),
+            Number.parseFloat(point.s ?? point.state),
+          ]).filter(([time]) => Number.isFinite(time));
+          // Hold the latest recorded value at each chart interval. Missing
+          // and unavailable readings remain gaps.
+          const readings = [];
+          let next = 0;
+          let value;
+          for (let time = start; time <= end; time += range.step) {
+            while (next < samples.length && samples[next][0] <= time) value = samples[next++][1];
+            if (Number.isFinite(value)) readings.push([time, value]);
+          }
+          data[id] = readings;
+        } else {
+          data[id] = points
+            .map((point) => [typeof point.start === "number" ? point.start : Date.parse(point.start), point.mean])
+            .filter(([time, value]) => Number.isFinite(time) && value != null);
+        }
+      }
       this._history = { name, range: rangeKey, start, end, at: Date.now(), data };
       this._historyError = null;
     } catch (err) {
@@ -4466,7 +5044,7 @@ class LevoitEsphomePanel extends HTMLElement {
       .map(
         ([key, r]) =>
           `<button class="seg${key === this._historyRange ? " on" : ""}" data-action="history-range" data-range="${key}">${esc(
-            r.label,
+            this._t(r.label),
           )}</button>`,
       )
       .join("");
@@ -4479,10 +5057,14 @@ class LevoitEsphomePanel extends HTMLElement {
     else {
       const stale = this._historyLoading || h.range !== this._historyRange;
       const band = shown.find((s) => s.band);
-      body = `<div class="hist${stale ? " stale" : ""}" tabindex="0" aria-label="Air quality history, ${esc(
+      const humid = this._view === "device" && this._humidifier();
+      const plots = humid
+        ? shown.map((series) => `<div class="hint pad">${esc(series.title)}</div>${this._plot([series], h)}`).join("")
+        : this._plot(shown.filter((s) => !s.band), h);
+      body = `<div class="hist${stale ? " stale" : ""}" tabindex="0" aria-label="${humid ? "Humidifier" : "Air quality"} history, ${esc(
         HISTORY_RANGES[h.range].label,
       )}; arrow keys move through the readings">
-        ${this._plot(shown.filter((s) => !s.band), h)}
+        ${plots}
         ${band ? `<div class="hist-row band-row"><div></div>${this._bandStrip(band, h)}<div></div></div>` : ""}
         ${this._timeAxis(h)}
         <div class="hist-tip" hidden></div>
@@ -4490,7 +5072,7 @@ class LevoitEsphomePanel extends HTMLElement {
     }
     return `<div class="card history">
       <div class="hist-head">
-        <h2>History</h2>
+        <h2>${this._text("History")}</h2>
         <div class="legend">${series.map((s) => this._legendChip(s)).join("")}</div>
         <div class="segs" role="group" aria-label="Range">${ranges}</div>
       </div>
@@ -4520,7 +5102,7 @@ class LevoitEsphomePanel extends HTMLElement {
       })
       .join("");
     return `<svg class="hist-band" viewBox="0 0 ${CHART.width} 10" preserveAspectRatio="none" role="img" aria-label="${esc(
-      `Air quality level, ${HISTORY_RANGES[h.range].label}`,
+      this._t("Air quality level, {range}", { range: this._t(HISTORY_RANGES[h.range].label) }),
     )}">${rects}<line class="xhair" y1="0" y2="10" x1="0" x2="0" visibility="hidden"></line></svg>`;
   }
 
@@ -4528,7 +5110,7 @@ class LevoitEsphomePanel extends HTMLElement {
     return ((t - h.start) / (h.end - h.start)) * CHART.width;
   }
 
-  // PM2.5 (area, left axis) and CADR (dashed line, right axis) in one chart
+  // Up to two axes per row. Break plotted lines at gaps in the readings.
   _plot(series, h) {
     const { width, height, top, bottom } = CHART;
     const y = (max) => (v) => top + (1 - v / max) * (height - top - bottom);
@@ -4578,7 +5160,7 @@ class LevoitEsphomePanel extends HTMLElement {
       axes[s.axis] = [max, max / 2, 0]
         .map(
           (v) =>
-            `<span class="ytick c-${s.color}" style="top:${((yOf(v) / height) * 100).toFixed(1)}%">${esc(formatNumber(v))}</span>`,
+            `<span class="ytick c-${s.color}" style="top:${((yOf(v) / height) * 100).toFixed(1)}%">${esc(this._formatNumber(v))}</span>`,
         )
         .join("");
     }
@@ -4603,7 +5185,7 @@ class LevoitEsphomePanel extends HTMLElement {
   // shared time axis under the charts: every few hours, every day at midnight,
   // or every Monday for 30 days
   _timeAxis(h) {
-    const lang = this._hass?.locale?.language;
+    const lang = language(this._hass);
     const { tick } = HISTORY_RANGES[h.range];
     const ticks = [];
     const at = new Date(h.start);
@@ -4705,8 +5287,8 @@ class LevoitEsphomePanel extends HTMLElement {
       if (s.band) {
         const index = s.index ? (h.data[s.index] || []).find(([pt]) => Math.abs(pt - snapped) <= tolerance) : null;
         const word = hit ? AQI_WORDS[this._bandLevel(s, hit[1])] || "—" : "—";
-        value.textContent = index ? `${formatNumber(Math.round(index[1]))} · ${word}` : word;
-      } else value.textContent = hit ? `${formatNumber(Math.round(hit[1] * 10) / 10)}${unit ? ` ${unit}` : ""}` : "—";
+        value.textContent = index ? `${this._formatNumber(Math.round(index[1]))} · ${word}` : word;
+      } else value.textContent = hit ? `${this._formatNumber(Math.round(hit[1] * 10) / 10)}${unit ? ` ${unit}` : ""}` : "—";
       const label = document.createElement("span");
       label.textContent = s.title;
       row.append(value, label);
@@ -4722,22 +5304,20 @@ class LevoitEsphomePanel extends HTMLElement {
 
   _infoSection() {
     const rows = [
-      this._readout("text_sensor.model", "Model"),
-      this._readout("text_sensor.esp_version", "Component"),
-      this._readout("text_sensor.mcu_version", "MCU firmware"),
-      this._readout("text_sensor.error_message", "Status"),
-      this._readout("sensor.ambient_light", "Ambient light"),
+      this._readout("text_sensor.model", this._t("Model")),
+      this._readout("text_sensor.esp_version", this._t("Component")),
+      this._readout("text_sensor.mcu_version", this._t("MCU firmware")),
+      this._readout("text_sensor.error_message", this._t("Status")),
+      this._readout("sensor.ambient_light", this._t("Ambient light")),
     ].filter(Boolean);
     if (!rows.length) return "";
     // open state kept here: the page re-renders on every state change
     return `<details class="card section info" ${this._infoOpen ? "open" : ""}>
       <summary class="sec-head" data-action="toggle-info" aria-expanded="${Boolean(this._infoOpen)}">
-        <h2>Info</h2>${icon("chevron")}
+        <h2>${this._text("Info")}</h2>${icon("chevron")}
       </summary>
       ${rows.join("")}
-      <div class="hint pad">Settings found by entity name${
-        this._page.from_config ? ", as named in the device's config" : ", as the tuct/levoit configs name them"
-      }.</div>
+      <div class="hint pad">${this._text("Settings found by entity name{source}.", { source: this._t(this._page.from_config ? ", as named in the device's config" : ", as the tuct/levoit configs name them") })}</div>
     </details>`;
   }
 
@@ -4760,7 +5340,7 @@ class LevoitEsphomePanel extends HTMLElement {
       const result = await this._hass.callWS({ type: "levoit_esphome/build_log", name: this._log.name });
       if (this._log) this._log.lines = result.lines;
     } catch (err) {
-      this._toast(`Log: ${err.message || err}`);
+      this._toast(this._t("Log: {reason}", { reason: err.message || err }));
     } finally {
       this._logFetching = false;
     }
@@ -4781,13 +5361,13 @@ class LevoitEsphomePanel extends HTMLElement {
     const d = this._device(this._log.name);
     const building = Boolean(d?.building);
     const lines = full ? this._log.lines || [] : d?.build?.tail || [];
-    const what = building ? "running build" : d?.last_build ? `last build, ${esc(this._time(d.last_build.at))}` : "last build";
+    const what = building ? this._text("running build") : d?.last_build ? this._text("last build, {time}", { time: this._time(d.last_build.at) }) : this._text("last build");
     return `<div class="backdrop" data-action="close-log">
-      <div class="log" role="dialog" aria-label="Build log of ${esc(title)}">
+      <div class="log" role="dialog" aria-label="${this._text("Build log of {device}", { device: title })}">
         <div class="log-head">
           <span>${esc(title)}: ${what}</span>
-          <button class="btn" data-action="log-full" ${this._logFetching ? "disabled" : ""}>${full ? "Last lines" : "Full log"}</button>
-          <button class="btn" data-action="close-log">Close</button>
+          <button class="btn" data-action="log-full" ${this._logFetching ? "disabled" : ""}>${full ? this._text("Last lines") : this._text("Full log")}</button>
+          <button class="btn" data-action="close-log">${this._text("Close")}</button>
         </div>
         ${this._stepsList(d?.build)}
         <pre class="${full ? "full" : "tail"}">${lines.length ? logLines(lines) : "No output yet."}</pre>
@@ -5001,7 +5581,7 @@ b.lv-debug { font-weight: 600; color: var(--secondary-text-color); }
 .fw-status .pbar { width: 72px; margin-left: 8px; }
 
 /* --- tabs and overview --- */
-.tabs { display: flex; gap: 4px; margin: 0 4px 16px; border-bottom: 1px solid var(--divider-color); }
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 4px 16px; border-bottom: 1px solid var(--divider-color); }
 .tab { font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; background: none; border: none;
   padding: 10px 14px; color: var(--secondary-text-color); border-bottom: 2px solid transparent; margin-bottom: -1px;
   display: inline-flex; align-items: center; gap: 6px; }
@@ -5024,6 +5604,8 @@ b.lv-debug { font-weight: 600; color: var(--secondary-text-color); }
   border-radius: var(--ha-card-border-radius, 12px);
   border: 1px solid var(--ha-card-border-color, var(--divider-color, #e0e0e0)); }
 .dcard:hover { border-color: var(--primary-color); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08); }
+.dcard.humidifier { cursor: default; }
+.dcard.humidifier [data-action="navigate"] { cursor: pointer; }
 .dcard:focus-visible { box-shadow: 0 0 0 2px var(--primary-color); }
 .dc-top { display: flex; align-items: center; gap: 12px; }
 .dev-tile { width: 44px; height: 44px; border-radius: 12px; flex: none; display: inline-flex; align-items: center;
@@ -5046,6 +5628,11 @@ b.lv-debug { font-weight: 600; color: var(--secondary-text-color); }
 .dc-filter.low .bar span { background: var(--warning-color, #ffa600); }
 .dc-filter.bad .bar span { background: var(--error-color, #db4437); }
 .dc-filter.low, .dc-filter.bad { color: var(--lv-q3-fg); }
+.dc-tank { display: inline-flex; align-items: center; gap: 4px; min-width: 0; color: var(--secondary-text-color); }
+.hero-status .dc-tank { font-size: 14px; }
+.dc-tank svg { width: 14px; height: 14px; flex: none; }
+.dc-tank.warning { color: var(--lv-q3-fg); }
+.dc-tank.water svg { color: var(--lv-accent-text); }
 .chip.bad-chip { background: var(--lv-q4-bg); color: var(--lv-q4-fg); padding: 1px 8px 1px 6px; }
 .dot-i { width: 7px; height: 7px; border-radius: 50%; background: var(--error-color, #db4437); }
 .dc-flags .chip { font-size: 11px; padding: 1px 8px; }
@@ -5056,7 +5643,23 @@ b.lv-debug { font-weight: 600; color: var(--secondary-text-color); }
 .power.small svg { width: 22px; height: 22px; }
 .dc-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: auto; }
 .dc-controls .segs { flex-wrap: nowrap; }
+.humidifier-controls { container: lv-card-controls / inline-size; flex-wrap: wrap; }
+.humidifier-controls > .lv-levels { flex: none; align-items: center; gap: 8px; }
+.humidifier-controls .lv-warm-picker { gap: 4px; }
+.humidifier-controls .lv-warm-picker .seg.sm { min-width: 28px; padding: 0 6px; }
+.humidifier-controls .lv-warm-picker .seg.sm:first-child { min-width: 36px; }
+@container lv-card-controls (width < 374px) {
+  .lv-levels:has(.lv-warm-picker.expanded) + .mode-select { display: none; }
+}
 .seg.sm { font-size: 13px; height: 32px; padding: 0 10px; min-width: 32px; }
+.lv-quick { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-width: 0; width: 100%; }
+.lv-levels { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 14px; }
+.lv-level { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.lv-level-icon { display: inline-flex; flex: none; --mdc-icon-size: 18px;
+  width: var(--mdc-icon-size); height: var(--mdc-icon-size); color: var(--secondary-text-color); }
+.lv-level-icon.humidifying { color: var(--lv-accent-text); }
+.lv-level-icon.heating { color: var(--lv-q3-fg); }
+.lv-level-options > .seg.sm { padding: 0 8px; }
 .mode-select { margin-left: auto; height: 36px; min-width: 100px; padding: 0 10px 0 14px; border-radius: 18px;
   font-weight: 500; font-size: 13px; background: var(--card-background-color, #fff); cursor: pointer; }
 .mode-select:hover:not(:disabled) { border-color: var(--primary-color); }
@@ -5089,6 +5692,7 @@ b.lv-debug { font-weight: 600; color: var(--secondary-text-color); }
 .hero { padding: 20px; margin-bottom: 16px; }
 .hero-main { display: flex; flex-wrap: wrap; align-items: center; gap: 24px 32px; }
 .hero-controls { display: flex; align-items: center; gap: 18px; flex: 1 1 420px; min-width: 0; }
+.lv-hero-controls { flex-basis: max-content; }
 .hero-rows { flex: 1; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .hero-status { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
 .hs-title { font-size: 22px; font-weight: 500; }
@@ -5198,6 +5802,8 @@ details.section[open] > summary { padding-bottom: 8px; }
 .lg.off .sw { background: none !important; box-shadow: inset 0 0 0 1.5px var(--secondary-text-color); }
 .sw { width: 12px; height: 12px; border-radius: 3px; flex: none; }
 .sw.c-pm { background: var(--lv-pm); } .sw.c-cadr { background: var(--lv-cadr); }
+.sw.c-mist { background: var(--lv-q1); }
+.sw.c-warm { height: 0; width: 14px; border-top: 2px dashed var(--lv-q4); border-radius: 0; }
 .sw.band { width: 16px; height: 8px; border-radius: 2px;
   background: linear-gradient(90deg, var(--lv-q1) 25%, var(--lv-q2) 25% 50%, var(--lv-q3) 50% 75%, var(--lv-q4) 75%); }
 .hist-band { display: block; width: 100%; height: 8px; border-radius: 4px; overflow: hidden; background: var(--lv-track); }
@@ -5216,6 +5822,10 @@ details.section[open] > summary { padding-bottom: 8px; }
 .hist-plot .area.c-pm { fill: var(--lv-pm); fill-opacity: 0.14; }
 .hist-plot .line.c-pm { stroke: var(--lv-pm); }
 .hist-plot .line.c-cadr { stroke: var(--lv-cadr); }
+.hist-plot .line.c-mist { stroke: var(--lv-q1); }
+.hist-plot .line.c-warm { stroke: var(--lv-q4); }
+.hist-levels { margin-top: 14px; }
+.hist-levels .hist-plot { height: 76px; }
 .hist-plot .line.dashed { stroke-dasharray: 5 3; }
 .hist-y.left .ytick { right: 0; }
 .hist-y.right .ytick { left: 0; right: auto; }
@@ -5341,6 +5951,15 @@ details.section[open] > summary { padding-bottom: 8px; }
 .add-wrap { position: relative; padding: 12px 20px 16px; border-top: 1px solid var(--divider-color); }
 .add-wrap > .btn { margin: 0; display: inline-flex; align-items: center; gap: 6px; }
 .add-wrap > .btn svg { width: 18px; height: 18px; }
+.stype-with-picker { flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.stype-with-picker .stype-label { padding-top: 0; }
+.stype-with-picker .stype-chips { flex: 1 1 120px; }
+.stype-with-picker .schip { max-width: 100%; box-sizing: border-box; }
+.stype-with-picker .schip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.stype-with-picker .schip > :not(span) { flex: none; }
+.stype-with-picker .add-wrap { display: contents; }
+.stype-with-picker .add-wrap > .btn { margin-left: auto; }
+.stype-with-picker .menu { position: static; flex-basis: 100%; width: auto; box-shadow: none; }
 .menu { position: absolute; top: 56px; left: 20px; z-index: 3; width: min(380px, calc(100% - 40px)); max-height: 320px;
   overflow: auto; padding: 6px; box-sizing: border-box; border-radius: 12px; background: var(--card-background-color, #fff);
   border: 1px solid var(--divider-color); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16); }
@@ -5362,6 +5981,7 @@ details.section[open] > summary { padding-bottom: 8px; }
 .grid-tbl > .gh { font-size: 12px; font-weight: 500; color: var(--secondary-text-color); border-top: 0; }
 .grid-tbl > .gl { justify-content: flex-start; flex-wrap: wrap; padding-left: 20px; }
 .grid-tbl .hint { margin: 0; }
+.grid-tbl.mist-speeds .gh { white-space: normal; text-align: center; }
 .rise { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; padding: 14px 20px;
   border-top: 1px solid var(--divider-color); font-size: 15px; }
 .rise .hint { margin: 0; }
@@ -5392,6 +6012,10 @@ details.section[open] > summary { padding-bottom: 8px; }
 .ms input::-moz-range-thumb { pointer-events: auto; width: 16px; height: 16px; border-radius: 50%;
   background: var(--card-background-color); border: 2px solid var(--primary-text-color); cursor: grab; }
 .ms input:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+.humidity-scale input:focus { z-index: 1; }
+.humidity-key { font-family: inherit; background: transparent; border: 1px solid var(--divider-color);
+  color: var(--secondary-text-color); cursor: pointer; }
+.humidity-key:focus-visible, .humidity-key:hover { color: var(--primary-text-color); border-color: var(--primary-color); }
 .ms .mv { position: absolute; top: 2px; transform: translateX(-50%); font-size: 12px; font-weight: 600;
   white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ms .mt { position: absolute; top: 46px; transform: translateX(-50%); font-size: 10.5px;
@@ -5473,6 +6097,10 @@ details.section[open] > summary { padding-bottom: 8px; }
 .now-row b { font-weight: 500; white-space: nowrap; }
 .now-row > span:last-child { flex: none; white-space: nowrap; }
 .now-row .hint { display: inline; margin: 0; }
+.now-humidity-block { margin-top: 16px; padding-top: 4px; border-top: 1px solid var(--divider-color); }
+.now-humidity > span { display: flex; flex-direction: column; gap: 3px; }
+.now-humidity > span:first-child > span { overflow: hidden; text-overflow: ellipsis; }
+.now-humidity > span:last-child { max-width: 44%; text-align: right; white-space: normal; }
 .ged .sec-head { flex-wrap: wrap; }
 .ged .segs { flex-wrap: nowrap; }
 @media (max-width: 900px) {

@@ -66,6 +66,8 @@ from .groups_logic import (
     COMBINE_MEDIAN,
     COMBINE_MIN,
     ERR_MEMBERS,
+    GROUP_AUTOMATION,
+    GROUP_PURIFIER,
     MODE_AUTO,
     MODE_MANUAL,
     PM1,
@@ -79,10 +81,12 @@ from .groups_logic import (
     GroupError,
     GroupSensor,
     History,
+    HumidityControl,
     LevelKeeper,
     Reading,
     Step,
     air_quality,
+    combine,
     evaluate,
     member_step,
     merge_sensors,
@@ -175,6 +179,11 @@ def _number(state: State | None) -> float | None:
     return value if math.isfinite(value) else None
 
 
+def _humidity_percent(state: State | None) -> float | None:
+    value = _number(state)
+    return value if value is not None and 0 <= value <= 100 else None
+
+
 def _fan_view(state: State) -> tuple[Any, ...]:
     """What a group sets on a member: power, mode and speed."""
     return (
@@ -243,6 +252,101 @@ def step_of(hass: HomeAssistant, config: GroupConfig, member: str, level: int) -
     return member_step(level, speeds, sleep, config.speeds_of(member))
 
 
+@dataclass(frozen=True)
+class LevoitHumidifier:
+    """A humidifier and the Home Assistant entities used to control it."""
+
+    entity_id: str
+    name: str
+    title: str
+    model: str
+    area_id: str | None
+    target: str | None
+    humidity: str | None
+    required_on: tuple[str, ...] = ()
+    required_off: tuple[str, ...] = ()
+
+
+@dataclass
+class HumidityRun:
+    """Per-device humidity hysteresis and the latest command awaiting feedback."""
+
+    engaged: bool = False
+    at_target_since: float | None = None
+    paused_until: float = 0
+    command: Step | None = None
+    sent_at: float = 0
+
+    def mist(
+        self,
+        settings: HumidityControl,
+        deficit: float | None,
+        is_on: bool,
+        now: float,
+        *,
+        member: str,
+    ) -> int | None:
+        """Return None to leave the fan alone or 0 to stop humidification."""
+        if deficit is None:
+            self.at_target_since = None
+            return 0 if self.engaged and is_on else None
+        if deficit <= 0:
+            if not is_on:
+                self.engaged = False
+                self.at_target_since = None
+                return None
+            if self.at_target_since is None:
+                self.at_target_since = now
+            if now - self.at_target_since >= settings.stop_minutes * 60:
+                return 0
+            return settings.mist_levels(member)[0]
+        self.at_target_since = None
+        if (self.engaged and is_on and self.command != STEP_OFF) or deficit >= settings.start_below:
+            return settings.mist(deficit, member)
+        return None
+
+
+def _humidity_plan(
+    hass: HomeAssistant,
+    settings: HumidityControl,
+    device: LevoitHumidifier,
+    fan: State | None,
+    reading: dict[str, Any],
+    *,
+    run: HumidityRun,
+    now: float,
+) -> tuple[int | None, str]:
+    """Evaluate the same next action for the controller and the editor preview."""
+    if not settings.enabled:
+        return None, STATUS_PAUSED
+    if fan is None or fan.state in OFFLINE:
+        return None, "offline"
+    if now < run.paused_until:
+        return None, "manual_pause"
+    is_on = fan.state == STATE_ON
+    value = reading["value"]
+    deficit = settings.target - value if value is not None else None
+    if settings.mode == MODE_MANUAL:
+        run.at_target_since = None
+        mist = settings.manual_level
+    else:
+        mist = run.mist(settings, deficit, is_on, now, member=device.entity_id)
+        if deficit is None:
+            return mist, STATUS_NO_SENSORS
+        if mist is None:
+            return None, "at_target" if deficit <= 0 else STATUS_WATCHING
+        if mist == 0:
+            return 0, "at_target" if deficit <= 0 else "off_band"
+    if not is_on and not settings.turn_on:
+        return None, "leave_off"
+    connected = all(hass.states.is_state(key, STATE_ON) for key in device.required_on)
+    ready = all(hass.states.is_state(key, STATE_OFF) for key in device.required_off)
+    if not (connected and ready):
+        run.engaged = False
+        return None, "blocked"
+    return mist, "holding" if run.at_target_since is not None else STATUS_IN_CONTROL
+
+
 class GroupManager:
     """The purifier groups: stored config, one runner per group."""
 
@@ -262,21 +366,60 @@ class GroupManager:
     async def async_load(self) -> None:
         """Read the groups (a "runtime" part from earlier versions is ignored)."""
         data = await self._store.async_load() or {}
-        for raw in data.get("groups", []):
+        for raw in (*data.get("groups", []), *data.get("automations", [])):
             try:
                 config = parse_config(raw, check_members=False)
             except GroupError as err:
-                _LOGGER.warning("Skipping a stored purifier group: %s", err)
+                _LOGGER.warning("Skipping a stored group: %s", err)
                 continue
             if config.id:
                 self.groups[config.id] = config
         self.dismissed_areas = [a for a in data.get("dismissed_areas", []) if isinstance(a, str)]
+        if self.groups and not data.get("automations_initialized"):
+            self._copy_purifier_groups()
+            await self._async_save()
+
+    @callback
+    def _copy_purifier_groups(self) -> None:
+        """Seed the new tab once without enabling a second controller."""
+        humidifiers = self.levoit_humidifiers()
+        fans = self.levoit_fans()
+        copied_sources = {group.source_group_id for group in self.groups.values()}
+        for source in list(self.groups.values()):
+            if source.kind != GROUP_PURIFIER or source.id in copied_sources:
+                continue
+            members = tuple(member for member in source.members if member not in humidifiers)
+            copied = replace(
+                source,
+                id=uuid4().hex,
+                kind=GROUP_AUTOMATION,
+                source_group_id=source.id,
+                enabled=False,
+                members=members,
+                humidifiers=tuple(member for member in source.members if member in humidifiers),
+                member_speeds={
+                    member: speeds
+                    for member, speeds in source.member_speeds.items()
+                    if member in members
+                },
+            )
+            if copied.members != source.members:
+                copied = self._with_sensors(copied, fans)
+            self.groups[copied.id] = copied
 
     @callback
     def _data_to_save(self) -> dict[str, Any]:
         return {
-            "groups": [config.as_dict() for config in self.groups.values()],
+            "groups": [
+                config.as_dict() for config in self.groups.values() if config.kind == GROUP_PURIFIER
+            ],
+            "automations": [
+                config.as_dict()
+                for config in self.groups.values()
+                if config.kind == GROUP_AUTOMATION
+            ],
             "dismissed_areas": self.dismissed_areas,
+            "automations_initialized": True,
         }
 
     async def _async_save(self) -> None:
@@ -373,6 +516,114 @@ class GroupManager:
         return fans
 
     @callback
+    def levoit_humidifiers(self) -> dict[str, LevoitHumidifier]:
+        """Fan entity id -> humidifier, with the mapped ESPHome humidity entities."""
+        data = self.coordinator.data
+        dev_reg = dr.async_get(self.hass)
+        humidifiers: dict[str, LevoitHumidifier] = {}
+        for device in data.devices.values() if data else ():
+            if device.model not in HUMIDIFIER_MODELS:
+                continue
+            controls = match_controls(
+                self.hass, device.esphome_device_id, device.model, device.control_names
+            )
+            if (fan := controls.get("fan.humidifier") or controls.get("fan.fan")) is None:
+                continue
+            entry = dev_reg.async_get(device.esphome_device_id)
+            humidifiers[fan] = LevoitHumidifier(
+                entity_id=fan,
+                name=device.name,
+                title=device.title,
+                model=device.model,
+                area_id=entry.area_id if entry else None,
+                target=controls.get("number.humidity_target"),
+                humidity=controls.get("sensor.humidity"),
+                required_on=tuple(
+                    controls[key] for key in ("binary_sensor.mcu_connection",) if key in controls
+                ),
+                required_off=tuple(
+                    controls[key]
+                    for key in (
+                        "binary_sensor.water_tank_empty",
+                        "binary_sensor.tank_removed",
+                        "binary_sensor.mcu_fault",
+                    )
+                    if key in controls
+                ),
+            )
+        return humidifiers
+
+    @callback
+    def humidity_readings(
+        self, config: GroupConfig, devices: dict[str, LevoitHumidifier] | None = None
+    ) -> list[dict[str, Any]]:
+        """The combined reading and effective target for each humidifier."""
+        if not config.humidifiers:
+            return []
+        if devices is None:
+            devices = self.levoit_humidifiers()
+        settings = config.humidity_control
+        built_in = {device.humidity for device in devices.values()}
+        samples = []
+        for sensor in settings.sensors:
+            state = self.hass.states.get(sensor)
+            valid = state is not None and (
+                sensor in built_in or state.attributes.get("device_class") == "humidity"
+            )
+            samples.append(
+                {"entity_id": sensor, "value": _humidity_percent(state) if valid else None}
+            )
+        numbers = [sample["value"] for sample in samples if sample["value"] is not None]
+        combined = combine(numbers, settings.combine) if numbers else None
+        readings = []
+        for member in config.humidifiers:
+            if (device := devices.get(member)) is None:
+                continue
+            value = combined
+            sources = samples
+            if not samples and device.humidity:
+                value = _humidity_percent(self.hass.states.get(device.humidity))
+                sources = [{"entity_id": device.humidity, "value": value}]
+            readings.append(
+                {
+                    "entity_id": member,
+                    "sensor": sources[0]["entity_id"] if len(sources) == 1 else None,
+                    "sensors": sources,
+                    "value": value,
+                    "target": settings.target,
+                }
+            )
+        return readings
+
+    @callback
+    def _humidity_preview(
+        self, config: GroupConfig, runner: GroupRunner | None
+    ) -> list[dict[str, Any]]:
+        if not config.humidifiers:
+            return []
+        devices = self.levoit_humidifiers()
+        readings = self.humidity_readings(config, devices)
+        now = _now()
+        for reading in readings:
+            member = reading["entity_id"]
+            run = (
+                runner.humidity_run_for_preview(member, config.humidity_control)
+                if runner
+                else HumidityRun()
+            )
+            mist, status = _humidity_plan(
+                self.hass,
+                config.humidity_control,
+                devices[member],
+                self.hass.states.get(member),
+                reading,
+                run=run,
+                now=now,
+            )
+            reading.update(mist=mist, status=status)
+        return readings
+
+    @callback
     def cadr_sensors(self, config: GroupConfig) -> tuple[str, ...]:
         """The CADR sensors of a group's purifiers."""
         fans = self.levoit_fans()
@@ -400,23 +651,58 @@ class GroupManager:
         return replace(config, sensors=merge_sensors(auto, config.sensors, config.removed_sensors))
 
     @callback
-    def group_of(self, entity_id: str) -> GroupConfig | None:
-        """The group a purifier is in."""
-        return next((g for g in self.groups.values() if entity_id in g.members), None)
+    def group_of(self, entity_id: str, kind: str = GROUP_PURIFIER) -> GroupConfig | None:
+        """The group a purifier or humidifier is in."""
+        return next(
+            (
+                g
+                for g in self.groups.values()
+                if g.kind == kind and (entity_id in g.members or entity_id in g.humidifiers)
+            ),
+            None,
+        )
 
     # ---- changes from the panel and the switch ----
 
     async def async_save_group(self, data: dict[str, Any]) -> GroupConfig:
         """Create or change a group; raises GroupError."""
-        config = parse_config(data)
+        prior = self.groups.get(str(data.get("id") or ""))
+        if prior is not None:
+            if data.get("kind", prior.kind) != prior.kind:
+                raise GroupError(ERR_MEMBERS, "A saved group cannot change tabs")
+            data = {
+                "humidifiers": prior.humidifiers,
+                "humidity_control": prior.as_dict().get("humidity_control"),
+                **data,
+                "kind": prior.kind,
+            }
+        config = parse_config({**data, "source_group_id": prior.source_group_id if prior else None})
         fans = self.levoit_fans()
+        if config.kind == GROUP_AUTOMATION:
+            fans = {
+                entity_id: fan
+                for entity_id, fan in fans.items()
+                if fan.model not in HUMIDIFIER_MODELS
+            }
         if unknown := [m for m in config.members if m not in fans]:
             raise GroupError(ERR_MEMBERS, f"Not a Levoit purifier: {', '.join(unknown)}")
         if config.id and config.id not in self.groups:
             raise GroupError(ERR_NOT_FOUND, "Unknown group")
+        if config.humidifiers:
+            known = self.levoit_humidifiers().keys() | set(prior.humidifiers if prior else ())
+            if unknown_humidifiers := set(config.humidifiers) - known:
+                raise GroupError(
+                    ERR_MEMBERS,
+                    f"Not a Levoit humidifier: {', '.join(sorted(unknown_humidifiers))}",
+                )
         group_id = config.id or uuid4().hex
+        devices = set(config.members) | set(config.humidifiers)
         for other in self.groups.values():
-            if other.id != group_id and (taken := set(other.members) & set(config.members)):
+            if (
+                other.id != group_id
+                and other.kind == config.kind
+                and (taken := devices.intersection((*other.members, *other.humidifiers)))
+            ):
                 raise GroupError(
                     ERR_MEMBERS, f"Already in the group {other.name}: {', '.join(sorted(taken))}"
                 )
@@ -438,6 +724,18 @@ class GroupManager:
 
     async def _async_apply(self, config: GroupConfig) -> None:
         old = self.groups.get(config.id)
+        controlled = set(config.members if config.enabled else ())
+        if config.humidity_control.enabled:
+            controlled.update(config.humidifiers)
+        for other in self.groups.values():
+            if other.kind != config.kind and (
+                (other.enabled and controlled.intersection(other.members))
+                or (other.humidity_control.enabled and controlled.intersection(other.humidifiers))
+            ):
+                raise GroupError(
+                    ERR_MEMBERS,
+                    f"Disable group control in {other.name} before enabling this group",
+                )
         self.groups[config.id] = config
         if (runner := self._runners.get(config.id)) is not None:
             await runner.async_update_config(config)
@@ -451,14 +749,13 @@ class GroupManager:
             if device := dev_reg.async_get_device_by_identifier(
                 group_identifier(config.id), self.coordinator.config_entry.entry_id
             ):
-                dev_reg.async_update_device(device.id, name=config.name)
+                dev_reg.async_update_device(device.id, name=config.device_name)
         self.async_notify(config.id)
 
     async def async_apply_now(self, group_id: str) -> None:
         """The editor's apply button: run the saved settings now.
 
-        The sensors' level is taken at once (no hold time) and purifiers paused
-        after a change by hand are set again.
+        Skip the purifier hold time and resume members paused by hand.
         """
         if group_id not in self.groups:
             raise GroupError(ERR_NOT_FOUND, "Unknown group")
@@ -507,6 +804,8 @@ class GroupManager:
         cadr = runner.cadr_sensors if runner is not None else ()
         numbers = [v for e in cadr if (v := _number(self.hass.states.get(e))) is not None]
         state["cadr"] = {"value": sum(numbers) if numbers else None, "sensors": list(cadr)}
+        if config.kind == GROUP_AUTOMATION:
+            state["humidity"] = self.humidity_readings(config)
         return state
 
     @staticmethod
@@ -538,6 +837,11 @@ class GroupManager:
         values = {r.entity_id: r.value for r in readings}
         return {
             "level": level,
+            **(
+                {"humidity": self._humidity_preview(config, runner)}
+                if config.kind == GROUP_AUTOMATION
+                else {}
+            ),
             "reason": describe(self.hass, config, result),
             "worst": result.worst.top if result.worst else None,
             "worst_type": result.worst.type if result.worst else None,
@@ -627,6 +931,7 @@ class GroupRunner:
         self.evaluation: Evaluation | None = None
         self.paused_until: dict[str, float] = {}
         self._targets: dict[str, Step] = {}  # step set per member the group runs
+        self._humidity: dict[str, HumidityRun] = {}
         self.cadr_sensors: tuple[str, ...] = ()  # its purifiers' CADR, for the total
         self._own: deque[str] = deque(maxlen=64)  # context ids of our calls
         self._lock = asyncio.Lock()
@@ -652,8 +957,25 @@ class GroupRunner:
             *(s.entity_id for s in self.config.sensors),
             *self.cadr_sensors,
         ]
+        if self.config.humidity_control.enabled:
+            devices = self.manager.levoit_humidifiers()
+            sensors = self.config.humidity_control.sensors
+            entities.extend(sensors)
+            for member in self.config.humidifiers:
+                if device := devices.get(member):
+                    entities.extend(
+                        entity
+                        for entity in (
+                            member,
+                            None if sensors else device.humidity,
+                            *device.required_on,
+                            *device.required_off,
+                        )
+                        if entity
+                    )
         self._unsubs.insert(
-            0, async_track_state_change_event(self.hass, entities, self._state_changed)
+            0,
+            async_track_state_change_event(self.hass, set(entities), self._state_changed),
         )
 
     @callback
@@ -687,9 +1009,32 @@ class GroupRunner:
 
     @callback
     def _state_changed(self, event: Event[EventStateChangedData]) -> None:
-        if event.data["entity_id"] in self.config.members:
+        member = event.data["entity_id"]
+        if member in self.config.members:
             self._member_changed(event)
+        elif (run := self._humidity.get(member)) is not None:
+            self._humidity_changed(event, run)
         self._schedule()
+
+    @callback
+    def _humidity_changed(self, event: Event[EventStateChangedData], run: HumidityRun) -> None:
+        old, new = event.data["old_state"], event.data["new_state"]
+        if (
+            run.command is not None
+            and self.config.respect_manual
+            and old is not None
+            and old.state not in OFFLINE
+            and new is not None
+            and new.state not in OFFLINE
+            and event.context.id not in self._own
+            and _fan_view(old) != _fan_view(new)
+            and _at_step(old, run.command)
+            and not _at_step(new, run.command)
+        ):
+            run.paused_until = _now() + self.config.manual_pause_min * 60
+            run.command = None
+            run.engaged = False
+            run.at_target_since = None
 
     @callback
     def _member_changed(self, event: Event[EventStateChangedData]) -> None:
@@ -722,15 +1067,38 @@ class GroupRunner:
         """
         async with self._lock:
             old = self.config
+            self.config = config
+            humidity_changed = (
+                old.humidifiers != config.humidifiers
+                or old.humidity_control != config.humidity_control
+            )
+            if humidity_changed:
+                if not config.humidity_control.enabled:
+                    self._humidity.clear()
+                for member in set(self._humidity) - set(config.humidifiers):
+                    del self._humidity[member]
+                if old.humidity_control != config.humidity_control:
+                    for run in self._humidity.values():
+                        run.at_target_since = None
+                if not (
+                    old.humidity_control.enabled or config.humidity_control.enabled
+                ) and old == replace(
+                    config, humidifiers=old.humidifiers, humidity_control=old.humidity_control
+                ):
+                    return
             self._release([m for m in self._targets if m not in config.members])
             for member in set(self.paused_until) - set(config.members):
                 del self.paused_until[member]
             self.config = config
-            if old.enabled and not config.enabled:
+            if config.kind == GROUP_PURIFIER and old.enabled and not config.enabled:
                 await self._async_turn_off_members()
             if old.mode == MODE_MANUAL and config.mode == MODE_AUTO:
                 self.keeper.since = None  # step down without waiting
-            if set(old.members) != set(config.members) or old.sensors != config.sensors:
+            if (
+                humidity_changed
+                or set(old.members) != set(config.members)
+                or old.sensors != config.sensors
+            ):
                 self._track()
         self._schedule()
 
@@ -738,6 +1106,8 @@ class GroupRunner:
         """Set every member for the sensors' level now, also ones changed by hand."""
         async with self._lock:
             self.paused_until.clear()
+            for run in self._humidity.values():
+                run.paused_until = 0
         await self.async_evaluate(now_level=True)
 
     async def async_release(self) -> None:
@@ -790,7 +1160,55 @@ class GroupRunner:
             else:
                 for member in config.members:
                     await self._async_set(member, level)
+            if config.humidity_control.enabled:
+                await self._async_humidify(now)
         self.manager.async_notify(config.id)
+
+    @callback
+    def humidity_run_for_preview(self, member: str, settings: HumidityControl) -> HumidityRun:
+        """Copy the humidity controller's state without changing it."""
+        run = replace(self._humidity[member]) if member in self._humidity else HumidityRun()
+        if settings != self.config.humidity_control:
+            run.at_target_since = None
+        return run
+
+    async def _async_humidify(self, now: float) -> None:
+        config = self.config
+        settings = config.humidity_control
+        devices = self.manager.levoit_humidifiers()
+        for reading in self.manager.humidity_readings(config, devices):
+            member = reading["entity_id"]
+            fan = self.hass.states.get(member)
+            if self._stopped or fan is None or fan.state in OFFLINE:
+                continue
+            run = self._humidity.setdefault(member, HumidityRun())
+            mist, _ = _humidity_plan(
+                self.hass, settings, devices[member], fan, reading, run=run, now=now
+            )
+            if mist is None:
+                continue
+            if mist:
+                step: Step = 1 + round((mist - 1) * (_fan_speeds(fan) - 1) / 2)
+                run.engaged = True
+            else:
+                step = STEP_OFF
+            if _at_step(fan, step):
+                run.command = step
+                continue
+            if step == run.command and now - run.sent_at < TICK.total_seconds():
+                continue
+            run.command = step
+            run.sent_at = now
+            if step == STEP_OFF:
+                await self._async_call(SERVICE_TURN_OFF, {ATTR_ENTITY_ID: member})
+            else:
+                await self._async_call(
+                    SERVICE_TURN_ON,
+                    {
+                        ATTR_ENTITY_ID: member,
+                        ATTR_PERCENTAGE: ranged_value_to_percentage((1, _fan_speeds(fan)), step),
+                    },
+                )
 
     async def _async_set(self, member: str, level: int) -> None:
         """Put a member at its step for the level: Off, Sleep, or Manual at a speed."""
@@ -843,7 +1261,7 @@ class GroupRunner:
             )
         except HomeAssistantError as err:
             _LOGGER.warning(
-                "Purifier group %s: %s on %s failed: %s",
+                "Group %s: %s on %s failed: %s",
                 self.config.name,
                 service,
                 data[ATTR_ENTITY_ID],

@@ -22,8 +22,11 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
+
+_LV_TARGET_PRESET = "number.lv600s_target_preset"
 
 ESPHOME_DOMAIN = "esphome"
 
@@ -134,6 +137,8 @@ DEFAULT_NAMES: dict[str, tuple[str, ...]] = {
     "sensor.mist_level": ("Mist Level",),
     "binary_sensor.water_tank_empty": ("Water Tank Empty",),
     "binary_sensor.tank_removed": ("Tank Removed",),
+    "binary_sensor.mcu_connection": ("MCU Connection",),
+    "binary_sensor.mcu_fault": ("MCU Fault",),
     "light.nightlight": ("Night Light",),
     "select.auto_profile": ("Auto Profile",),
     "select.humidity_subtype": ("Humidity Mode",),
@@ -157,8 +162,11 @@ MODEL_NAMES: dict[str, dict[str, tuple[str, ...]]] = {
     # Their fan is not "Fan", so not fan.fan: purifier groups take fan.fan.
     # The LV600S target is a template number in lv600s-controls.yaml.
     "LV600S": {
+        "fan.fan": (),
         "fan.humidifier": ("Humidifier",),
-        "number.humidity_target": ("Target Humidity Preset",),
+        "number.humidity_target": ("Target Humidity Preset", "Target Humidity"),
+        "text_sensor.timer_duration_remaining": ("Timer Remaining", "Timer Remaining Seconds"),
+        "number.warm_level": ("Warm Level", "Warm Mist"),
     },
     "OASISMIST450S": {
         "fan.humidifier": ("Humidifier",),
@@ -207,6 +215,37 @@ def config_names(config: Mapping[str, Any]) -> dict[str, str]:
             name = entry.get("name")
             if isinstance(kind, str) and isinstance(name, str) and name:
                 names[f"{platform}.{kind}"] = name
+    shared = config.get("levoit")
+    blocks = shared if isinstance(shared, list) else [shared]
+    if any(isinstance(block, Mapping) and block.get("model") == "LV600S" for block in blocks):
+        if "fan.fan" in names:
+            names["fan.humidifier"] = names.pop("fan.fan")
+        names.update(_lv600s_template_names(config))
+    return names
+
+
+def _lv600s_template_names(config: Mapping[str, Any]) -> dict[str, str]:
+    """Resolve the stable template IDs in the shared LV600S template."""
+    names: dict[str, str] = {}
+    ids = {
+        "humidifier_display": "switch.display",
+        "humidifier_mode_status": "text_sensor.reported_mode",
+        "humidifier_target": "number.humidity_target",
+        "humidifier_target_preset": _LV_TARGET_PRESET,
+        "humidifier_warm": "number.warm_level",
+        "humidifier_timer": "number.timer",
+        "humidifier_timer_duration": "text_sensor.timer_duration_initial",
+        "humidifier_timer_remaining": "text_sensor.timer_duration_remaining",
+    }
+    for platform in ("switch", "number", "text_sensor"):
+        entries = config.get(platform)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, Mapping) and entry.get("platform") == "template":
+                entry_id, name = entry.get("id"), entry.get("name")
+                if isinstance(entry_id, str) and entry_id in ids and isinstance(name, str):
+                    names[ids[entry_id]] = name
     return names
 
 
@@ -215,11 +254,22 @@ def _norm(name: str) -> str:
 
 
 def _candidates(key: str, model: str | None, configured: Mapping[str, str]) -> Iterable[str]:
+    if model == "LV600S" and key == "number.humidity_target" and _LV_TARGET_PRESET in configured:
+        yield configured[_LV_TARGET_PRESET]
     if key in configured:
         yield configured[key]
     yield from MODEL_NAMES.get(model or "", {}).get(key, ())
     if key not in MODEL_NAMES.get(model or "", {}):
         yield from DEFAULT_NAMES.get(key, ())
+
+
+def _esphome_entity_type(unique_id: str) -> str | None:
+    # ESPHome has used both mac-platform-object_id and mac/device/platform/name.
+    if "/" in unique_id:
+        parts = unique_id.split("/", 3)
+        return parts[2] if len(parts) == 4 else None
+    parts = unique_id.split("-", 2)
+    return parts[1] if len(parts) == 3 else None
 
 
 def match_controls(
@@ -235,28 +285,45 @@ def match_controls(
     not the level.
     """
     configured = configured or {}
-    entities: list[tuple[str, str, str]] = []  # domain, normalised name, entity_id
+    entities: list[tuple[str, str, str, str]] = []
     for entry in er.async_entries_for_device(er.async_get(hass), device_id):
         if entry.platform != ESPHOME_DOMAIN or entry.disabled_by is not None:
             continue
         if entry.original_name:
-            entities.append((entry.domain, _norm(entry.original_name), entry.entity_id))
+            entities.append(
+                (entry.domain, _norm(entry.original_name), entry.entity_id, entry.unique_id)
+            )
 
     # keys with a specific source first: config names, then model exceptions
+    model_names = MODEL_NAMES.get(model or "", {})
+    available_keys = dict.fromkeys((*DEFAULT_NAMES, *model_names))
     keys = sorted(
-        DEFAULT_NAMES,
-        key=lambda k: (k not in configured, k not in MODEL_NAMES.get(model or "", {})),
+        available_keys,
+        key=lambda k: (k not in configured, k not in model_names),
     )
     found: dict[str, str] = {}
     used: set[str] = set()
 
-    def match(key: str, *, suffix: bool) -> None:
+    def match(
+        key: str,
+        *,
+        suffix: bool,
+        source: str | None = None,
+        available_only: bool = False,
+        names: Iterable[str] | None = None,
+    ) -> None:
         domain = PLATFORM_DOMAINS[key.split(".", 1)[0]]
-        for name in _candidates(key, model, configured):
+        for name in names if names is not None else _candidates(key, model, configured):
             wanted = _norm(name)
-            for entity_domain, entity_name, entity_id in entities:
+            for entity_domain, entity_name, entity_id, unique_id in entities:
                 if entity_domain != domain or entity_id in used:
                     continue
+                if source and _esphome_entity_type(unique_id) != source:
+                    continue
+                if available_only:
+                    state = hass.states.get(entity_id)
+                    if state is None or state.state == STATE_UNAVAILABLE:
+                        continue
                 # suffix: older configs without friendly_name put the device
                 # name in front ("bedroom Auto Mode")
                 if entity_name == wanted or (suffix and entity_name.endswith(f" {wanted}")):
@@ -265,7 +332,23 @@ def match_controls(
                     return
 
     for key in keys:
-        match(key, suffix=False)
+        if model == "LV600S" and key == "text_sensor.timer_duration_remaining":
+            # Prefer a reporting text timer; the registry can retain old sensors.
+            names = (configured[key],) if key in configured else None
+            for source, available_only in (
+                ("text_sensor", True),
+                ("sensor", True),
+                ("text_sensor", False),
+            ):
+                match(key, suffix=False, source=source, available_only=available_only, names=names)
+                if key not in found:
+                    match(
+                        key, suffix=True, source=source, available_only=available_only, names=names
+                    )
+                if key in found:
+                    break
+        if key not in found:
+            match(key, suffix=False)
     for key in keys:
         if key not in found:
             match(key, suffix=True)

@@ -1,6 +1,6 @@
 """Purifier groups: the rules, without Home Assistant.
 
-A group ties two or more purifiers to shared air sensors. The sensors of one
+A group ties its purifiers to shared air sensors. The sensors of one
 type (PM1, PM2.5, PM10, the Levoit AQI level) are combined into one value, by
 default the highest; each type's value gives a level from 1 (very good air) to
 4 (poor), and the worst type sets the group level. Each member runs at a step
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from itertools import pairwise
 from statistics import fmean, median
 from typing import Any
@@ -48,6 +48,8 @@ type Step = int | str
 
 MAX_LEVEL = 4
 MIN_MEMBERS = 2
+GROUP_PURIFIER = "purifier"
+GROUP_AUTOMATION = "automation"
 MAX_FAN_SPEEDS = 10
 
 # Where levels 2, 3 and 4 start per sensor type, in µg/m³; level 1 is below.
@@ -108,6 +110,40 @@ DEFAULT_MEMBER_SPEEDS = MemberSpeeds()
 
 
 @dataclass(frozen=True)
+class HumidityControl:
+    """Optional humidity control for the humidifiers in an automation."""
+
+    enabled: bool = False
+    mode: str = MODE_AUTO
+    manual_level: int = 1
+    sensors: tuple[str, ...] = ()  # otherwise each humidifier uses its own reading
+    combine: str = COMBINE_MIN
+    target: int = 55
+    start_below: int = 2
+    medium_below: int = 5
+    high_below: int = 10
+    low_mist: int = 1
+    medium_mist: int = 2
+    high_mist: int = 3
+    member_mist: Mapping[str, tuple[int, int, int]] = field(default_factory=dict)
+    stop_minutes: int = 0
+    turn_on: bool = True
+
+    def mist_levels(self, member: str) -> tuple[int, int, int]:
+        """The low, medium and high bands as this member runs them."""
+        return self.member_mist.get(member, (self.low_mist, self.medium_mist, self.high_mist))
+
+    def mist(self, deficit: float, member: str) -> int:
+        """Mist level while humidification is running, by distance to the target."""
+        low, medium, high = self.mist_levels(member)
+        if deficit >= self.high_below:
+            return high
+        if deficit >= self.medium_below:
+            return medium
+        return low
+
+
+@dataclass(frozen=True)
 class GroupConfig:
     """One purifier group, as saved."""
 
@@ -133,6 +169,15 @@ class GroupConfig:
     manual_level: int = 1
     # per member: its lowest and highest step (absent: speed 1 to its fastest)
     member_speeds: Mapping[str, MemberSpeeds] = field(default_factory=dict)
+    humidifiers: tuple[str, ...] = ()
+    humidity_control: HumidityControl = field(default_factory=HumidityControl)
+    kind: str = GROUP_PURIFIER
+    source_group_id: str | None = None
+
+    @property
+    def device_name(self) -> str:
+        """The Home Assistant device name, distinct for copied groups."""
+        return f"{self.name} (Automation)" if self.kind == GROUP_AUTOMATION else self.name
 
     def speeds_of(self, member: str) -> MemberSpeeds:
         """A member's range (the default when it has none)."""
@@ -143,6 +188,16 @@ class GroupConfig:
         return {
             "id": self.id,
             "name": self.name,
+            **(
+                {
+                    "kind": self.kind,
+                    "humidifiers": list(self.humidifiers),
+                    "humidity_control": asdict(self.humidity_control),
+                    "source_group_id": self.source_group_id,
+                }
+                if self.kind == GROUP_AUTOMATION
+                else {}
+            ),
             "area_id": self.area_id,
             "enabled": self.enabled,
             "members": list(self.members),
@@ -195,6 +250,64 @@ def _choice(data: Mapping[str, Any], key: str, default: str, choices: Iterable[s
     if value not in choices:
         raise GroupError(ERR_INVALID, f"{key} must be one of {', '.join(choices)}")
     return value
+
+
+def _humidity_control(data: Any, members: tuple[str, ...]) -> HumidityControl:
+    if data is None:
+        return HumidityControl()
+    if not isinstance(data, Mapping):
+        raise GroupError(ERR_INVALID, "humidity_control must be an object")
+    previous = data.get("sensor")
+    sensors = _entity_ids(
+        data.get("sensors", [previous] if previous is not None else ()), "humidity_control.sensors"
+    )
+    if any(not sensor.startswith("sensor.") or len(sensor) <= 7 for sensor in sensors):
+        raise GroupError(ERR_INVALID, "Pick humidity sensor entities")
+    # Groups saved before the automation had its own required target used null.
+    target = (
+        _int(data, "target", HumidityControl.target, 40, 80)
+        if data.get("target") is not None
+        else HumidityControl.target
+    )
+    start = _int(data, "start_below", HumidityControl.start_below, 1, 30)
+    medium = _int(data, "medium_below", HumidityControl.medium_below, 1, 40)
+    high = _int(data, "high_below", HumidityControl.high_below, 1, 50)
+    if not start <= medium <= high:
+        raise GroupError(ERR_THRESHOLDS, "Humidity thresholds must rise from start to high mist")
+    if high > target:
+        raise GroupError(ERR_THRESHOLDS, "Humidity thresholds must be at or above 0%")
+    raw_mist = data.get("member_mist", {})
+    if not isinstance(raw_mist, Mapping):
+        raise GroupError(ERR_INVALID, "Mist levels must be per humidifier")
+    member_mist = {}
+    for member in members:
+        if member not in raw_mist:
+            continue
+        levels = raw_mist[member]
+        if (
+            not isinstance(levels, (list, tuple))
+            or len(levels) != 3
+            or any(type(level) is not int or not 0 <= level <= 3 for level in levels)
+        ):
+            raise GroupError(ERR_INVALID, f"{member} needs three mist levels from 0 (Off) to 3")
+        member_mist[member] = tuple(levels)
+    return HumidityControl(
+        enabled=_bool(data, "enabled", False) and bool(members),
+        mode=_choice(data, "mode", MODE_AUTO, (MODE_AUTO, MODE_MANUAL)),
+        manual_level=_int(data, "manual_level", HumidityControl.manual_level, 1, 3),
+        sensors=sensors,
+        combine=_choice(data, "combine", COMBINE_MIN, COMBINES),
+        target=target,
+        start_below=start,
+        medium_below=medium,
+        high_below=high,
+        low_mist=_int(data, "low_mist", HumidityControl.low_mist, 1, 3),
+        medium_mist=_int(data, "medium_mist", HumidityControl.medium_mist, 1, 3),
+        high_mist=_int(data, "high_mist", HumidityControl.high_mist, 1, 3),
+        member_mist=member_mist,
+        stop_minutes=_int(data, "stop_minutes", HumidityControl.stop_minutes, 0, 30),
+        turn_on=_bool(data, "turn_on", True),
+    )
 
 
 def _thresholds(data: Any) -> dict[str, tuple[float, ...]]:
@@ -313,20 +426,32 @@ def parse_config(data: Mapping[str, Any], *, check_members: bool = True) -> Grou
             raise GroupError(ERR_INVALID, "The group needs a name")
         name = ""
     members = _entity_ids(data.get("members"), "members")
-    if check_members and len(members) < MIN_MEMBERS:
-        raise GroupError(ERR_MEMBERS, f"Pick at least {MIN_MEMBERS} purifiers")
+    kind = _choice(data, "kind", GROUP_PURIFIER, (GROUP_PURIFIER, GROUP_AUTOMATION))
+    humidifiers = _entity_ids(data.get("humidifiers"), "humidifiers")
+    if kind == GROUP_PURIFIER:
+        if humidifiers:
+            raise GroupError(ERR_MEMBERS, "Add humidifiers from Automations")
+        if check_members and len(members) < MIN_MEMBERS:
+            raise GroupError(ERR_MEMBERS, f"Pick at least {MIN_MEMBERS} purifiers")
+    elif set(members).intersection(humidifiers):
+        raise GroupError(ERR_MEMBERS, "A device cannot be both a purifier and a humidifier")
+    elif check_members and not (members or humidifiers):
+        raise GroupError(ERR_MEMBERS, "Pick at least one device")
     rise = data.get("rise") or {}
     if not isinstance(rise, Mapping):
         raise GroupError(ERR_INVALID, "rise must be an object")
     area_id = data.get("area_id")
     if area_id is not None and not isinstance(area_id, str):
         raise GroupError(ERR_INVALID, "area_id must be text")
+    source_group_id = data.get("source_group_id") if kind == GROUP_AUTOMATION else None
+    if source_group_id is not None and not isinstance(source_group_id, str):
+        raise GroupError(ERR_INVALID, "source_group_id must be text")
     return GroupConfig(
         id=str(data.get("id") or ""),
         name=name.strip(),
         members=members,
         area_id=area_id or None,
-        enabled=_bool(data, "enabled", True),
+        enabled=_bool(data, "enabled", True) and (kind == GROUP_PURIFIER or bool(members)),
         sensors=_sensors(data.get("sensors")),
         removed_sensors=_entity_ids(data.get("removed_sensors"), "removed_sensors"),
         combine=_combine(data.get("combine")),
@@ -343,6 +468,12 @@ def parse_config(data: Mapping[str, Any], *, check_members: bool = True) -> Grou
         mode=_choice(data, "mode", MODE_AUTO, (MODE_AUTO, MODE_MANUAL)),
         manual_level=_int(data, "manual_level", 1, 1, MAX_LEVEL),
         member_speeds=_member_speeds(data, members),
+        humidifiers=humidifiers,
+        humidity_control=_humidity_control(data.get("humidity_control"), humidifiers)
+        if kind == GROUP_AUTOMATION
+        else HumidityControl(),
+        kind=kind,
+        source_group_id=source_group_id,
     )
 
 
