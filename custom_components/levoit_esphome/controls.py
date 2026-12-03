@@ -162,6 +162,7 @@ MODEL_NAMES: dict[str, dict[str, tuple[str, ...]]] = {
     # Their fan is not "Fan", so not fan.fan: purifier groups take fan.fan.
     # The LV600S target is a template number in lv600s-controls.yaml.
     "LV600S": {
+        "fan.fan": (),
         "fan.humidifier": ("Humidifier",),
         "number.humidity_target": ("Target Humidity Preset", "Target Humidity"),
         "text_sensor.timer_duration_remaining": ("Timer Remaining", "Timer Remaining Seconds"),

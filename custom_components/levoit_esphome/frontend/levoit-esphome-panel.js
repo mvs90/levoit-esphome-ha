@@ -207,7 +207,7 @@ const HISTORY_SERIES = [
 ];
 const HUMIDIFIER_HISTORY_SERIES = [
   { key: "sensor.humidity", title: "Humidity", color: "pm", axis: "left", area: true },
-  { key: "sensor.temperature", title: "Temperature", color: "pm1", axis: "left" },
+  { key: "sensor.temperature", title: "Temperature", color: "pm1", axis: "left", decimals: 1 },
   { key: "sensor.mist_level", title: "Mist level", color: "pm10", axis: "left" },
   { key: "number.warm_level", title: "Warm mist setting", color: "cadr", axis: "left" },
 ];
@@ -658,7 +658,7 @@ class LevoitEsphomePanel extends HTMLElement {
 
   _device(name) {
     return (
-      this._data?.devices.find((d) => d.name === name) ||
+      this._data?.devices?.find((d) => d.name === name) ||
       (this._data?.pending || []).find((p) => p.name === name)
     );
   }
@@ -867,7 +867,7 @@ class LevoitEsphomePanel extends HTMLElement {
 
   async _callService(domain, service, entityId, args) {
     const device = this._view === "device" ? this._page
-      : this._data?.devices.find((d) => Object.values(d.controls || {}).includes(entityId));
+      : this._data?.devices?.find((d) => Object.values(d.controls || {}).includes(entityId));
     const issue = this._mcuIssue(device);
     if (issue) {
       this._toast(issue);
@@ -4448,7 +4448,8 @@ class LevoitEsphomePanel extends HTMLElement {
       now = `${shownValue} ${AQI_WORDS[this._bandLevel(s, st.state)] || ""}`.trim();
     } else if (ok) {
       const unit = st.attributes.unit_of_measurement || "";
-      now = `${formatNumber(Math.round(parseFloat(st.state)))}${unit ? ` ${unit}` : ""}`;
+      const scale = 10 ** (s.decimals ?? 0);
+      now = `${formatNumber(Math.round(parseFloat(st.state) * scale) / scale)}${unit ? ` ${unit}` : ""}`;
     }
     const shown = !this._histHidden.has(s.key);
     const swatch = s.band
@@ -4491,8 +4492,8 @@ class LevoitEsphomePanel extends HTMLElement {
             typeof point.lu === "number" ? point.lu * 1000 : Date.parse(point.last_updated),
             Number.parseFloat(point.s ?? point.state),
           ]).filter(([time]) => Number.isFinite(time));
-          // State history includes the state at start. Hold it until its next
-          // change, but leave gaps for unavailable or non-numeric states.
+          // Hold the latest recorded value at each chart interval. Missing
+          // and unavailable readings remain gaps.
           const readings = [];
           let next = 0;
           let value;
