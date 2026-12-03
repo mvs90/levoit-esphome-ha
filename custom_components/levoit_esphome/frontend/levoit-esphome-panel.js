@@ -203,8 +203,12 @@ const HISTORY_REFRESH_MS = 5 * 60e3;
 const HISTORY_SERIES = [
   { key: "sensor.pm25", title: "PM2.5", color: "pm", axis: "left", area: true },
   { key: "sensor.current_cadr", title: "CADR", color: "cadr", axis: "right" },
-  // humidifiers
+];
+const HUMIDIFIER_HISTORY_SERIES = [
   { key: "sensor.humidity", title: "Humidity", color: "pm", axis: "left", area: true },
+  { key: "sensor.temperature", title: "Temperature", color: "pm1", axis: "left", decimals: 1 },
+  { key: "sensor.mist_level", title: "Mist level", color: "pm10", axis: "left" },
+  { key: "number.warm_level", title: "Warm mist setting", color: "cadr", axis: "left" },
 ];
 // a group's page: its combined PM values on one left axis, its total CADR on
 // the right, and its level as the band (keys of the group's entities)
@@ -4384,6 +4388,8 @@ class LevoitEsphomePanel extends HTMLElement {
       return series;
     }
     const controls = this._page?.controls || {};
+    if (this._humidifier())
+      return HUMIDIFIER_HISTORY_SERIES.filter((s) => controls[s.key]).map((s) => ({ ...s, entity: controls[s.key] }));
     const series = HISTORY_SERIES.filter((s) => controls[s.key]).map((s) => ({ ...s, entity: controls[s.key] }));
     const level = controls["sensor.aqi"];
     const index = controls["sensor.aqi_index"];
@@ -4413,7 +4419,8 @@ class LevoitEsphomePanel extends HTMLElement {
       now = `${shownValue} ${AQI_WORDS[this._bandLevel(s, st.state)] || ""}`.trim();
     } else if (ok) {
       const unit = st.attributes.unit_of_measurement || "";
-      now = `${formatNumber(Math.round(parseFloat(st.state)))}${unit ? ` ${unit}` : ""}`;
+      const scale = 10 ** (s.decimals ?? 0);
+      now = `${formatNumber(Math.round(parseFloat(st.state) * scale) / scale)}${unit ? ` ${unit}` : ""}`;
     }
     const shown = !this._histHidden.has(s.key);
     const swatch = s.band
@@ -4434,20 +4441,44 @@ class LevoitEsphomePanel extends HTMLElement {
     const start = end - range.ms;
     this._historyLoading = true;
     try {
+      const raw = this._view === "device" && this._humidifier();
+      const ids = [...new Set(series.flatMap((s) => [s.entity, s.index].filter(Boolean)))];
       const result = await this._hass.callWS({
-        type: "recorder/statistics_during_period",
         start_time: new Date(start).toISOString(),
         end_time: new Date(end).toISOString(),
-        statistic_ids: [...new Set(series.flatMap((s) => [s.entity, s.index].filter(Boolean)))],
-        period: range.period,
-        types: ["mean"],
+        ...(raw ? {
+          type: "history/history_during_period", entity_ids: ids,
+          include_start_time_state: true, no_attributes: true, minimal_response: true,
+        } : {
+          type: "recorder/statistics_during_period", statistic_ids: ids,
+          period: range.period, types: ["mean"],
+        }),
       });
       if (name !== this._historyKey() || rangeKey !== this._historyRange) return;
       const data = {};
-      for (const id of new Set(series.flatMap((s) => [s.entity, s.index].filter(Boolean))))
-        data[id] = (result?.[id] || [])
-          .map((p) => [typeof p.start === "number" ? p.start : Date.parse(p.start), p.mean])
-          .filter(([t, v]) => Number.isFinite(t) && v !== null && v !== undefined);
+      for (const id of ids) {
+        const points = result?.[id] || [];
+        if (raw) {
+          const samples = points.map((point) => [
+            typeof point.lu === "number" ? point.lu * 1000 : Date.parse(point.last_updated),
+            Number.parseFloat(point.s ?? point.state),
+          ]).filter(([time]) => Number.isFinite(time));
+          // State history includes the state at start. Hold it until its next
+          // change, but leave gaps for unavailable or non-numeric states.
+          const readings = [];
+          let next = 0;
+          let value;
+          for (let time = start; time <= end; time += range.step) {
+            while (next < samples.length && samples[next][0] <= time) value = samples[next++][1];
+            if (Number.isFinite(value)) readings.push([time, value]);
+          }
+          data[id] = readings;
+        } else {
+          data[id] = points
+            .map((point) => [typeof point.start === "number" ? point.start : Date.parse(point.start), point.mean])
+            .filter(([time, value]) => Number.isFinite(time) && value != null);
+        }
+      }
       this._history = { name, range: rangeKey, start, end, at: Date.now(), data };
       this._historyError = null;
     } catch (err) {
@@ -4479,10 +4510,14 @@ class LevoitEsphomePanel extends HTMLElement {
     else {
       const stale = this._historyLoading || h.range !== this._historyRange;
       const band = shown.find((s) => s.band);
-      body = `<div class="hist${stale ? " stale" : ""}" tabindex="0" aria-label="Air quality history, ${esc(
+      const humid = this._view === "device" && this._humidifier();
+      const plots = humid
+        ? shown.map((series) => `<div class="hint pad">${esc(series.title)}</div>${this._plot([series], h)}`).join("")
+        : this._plot(shown.filter((s) => !s.band), h);
+      body = `<div class="hist${stale ? " stale" : ""}" tabindex="0" aria-label="${humid ? "Humidifier" : "Air quality"} history, ${esc(
         HISTORY_RANGES[h.range].label,
       )}; arrow keys move through the readings">
-        ${this._plot(shown.filter((s) => !s.band), h)}
+        ${plots}
         ${band ? `<div class="hist-row band-row"><div></div>${this._bandStrip(band, h)}<div></div></div>` : ""}
         ${this._timeAxis(h)}
         <div class="hist-tip" hidden></div>
